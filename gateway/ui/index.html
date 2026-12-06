@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#050508">
 <title>Gateway</title>
 <link rel="stylesheet" href="app.css">
 </head>
@@ -17,23 +18,20 @@
       <form id="composer" class="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="Ask anything" aria-label="Message"></textarea>
         <button id="send" class="send" type="submit" aria-label="Send" disabled>
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
+          <svg class="arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
+          <svg class="stop" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/></svg>
         </button>
       </form>
     </main>
   </div>
 </div>
 
-<div class="corner">
-  <button id="more" class="more" type="button" aria-label="Settings" aria-haspopup="menu" aria-expanded="false">
+<nav class="corner">
+  <button id="more" class="more" type="button" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">
     <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg>
   </button>
-  <div id="menu" class="menu" role="menu" hidden>
-    <div id="routes"></div>
-    <hr>
-    <button id="reset" type="button" role="menuitem">New chat</button>
-  </div>
-</div>
+  <div id="menu" class="menu" role="menu" aria-label="Settings" hidden></div>
+</nav>
 <script src="app.js"></script>
 </body>
 </html>

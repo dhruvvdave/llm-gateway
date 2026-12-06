@@ -2,7 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .env
-data/
+/data/
 evals/results/
 results/
 .pytest_cache/

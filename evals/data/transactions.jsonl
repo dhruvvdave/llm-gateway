@@ -1,0 +1,300 @@
+{"id": "tx-0000", "text": "TICKETMASTER*MAPLE -$20.14", "label": "entertainment"}
+{"id": "tx-0001", "text": "PAYROLL DEPOSIT QUEEN INC +$526.20", "label": "income"}
+{"id": "tx-0002", "text": "DIRECT DEP NORTHSTAR CORP +$1,991.22", "label": "income"}
+{"id": "tx-0003", "text": "STARBUCKS 1586 -$40.51", "label": "dining"}
+{"id": "tx-0004", "text": "TFR TO SAVINGS 3757 -$2,845.74", "label": "transfer"}
+{"id": "tx-0005", "text": "INTERAC E-TRF 912 TO KING -$187.42", "label": "transfer"}
+{"id": "tx-0006", "text": "SHELL 6967 -$52.74", "label": "transport"}
+{"id": "tx-0007", "text": "TFR TO TFSA -$354.01", "label": "transfer"}
+{"id": "tx-0008", "text": "ONLINE BANKING TRANSFER 6201 -$1,665.85", "label": "transfer"}
+{"id": "tx-0009", "text": "PIZZA PIZZA 1076 -$21.71", "label": "dining"}
+{"id": "tx-0010", "text": "OPENAI *CHATGPT -$16.64", "label": "subscriptions"}
+{"id": "tx-0011", "text": "DR KING DENTAL -$239.96", "label": "health"}
+{"id": "tx-0012", "text": "VIA RAIL 1441 -$476.33", "label": "travel"}
+{"id": "tx-0013", "text": "DR LAKESHORE DENTAL -$185.82", "label": "health"}
+{"id": "tx-0014", "text": "TIM HORTONS #8487 -$18.19", "label": "dining"}
+{"id": "tx-0015", "text": "TICKETMASTER*SUMMIT -$15.49", "label": "entertainment"}
+{"id": "tx-0016", "text": "NETFLIX.COM -$24.73", "label": "subscriptions"}
+{"id": "tx-0017", "text": "STEAM PURCHASE -$79.53", "label": "entertainment"}
+{"id": "tx-0018", "text": "SHOPPERS DRUG MART #1633 -$146.44", "label": "health"}
+{"id": "tx-0019", "text": "NETFLIX.COM -$21.18", "label": "subscriptions"}
+{"id": "tx-0020", "text": "GOOGLE *YOUTUBE PREMIUM -$27.18", "label": "subscriptions"}
+{"id": "tx-0021", "text": "CINEPLEX 7664 -$33.53", "label": "entertainment"}
+{"id": "tx-0022", "text": "DOORDASH*KING -$70.07", "label": "dining"}
+{"id": "tx-0023", "text": "GREEN P PARKING 4156 -$38.97", "label": "transport"}
+{"id": "tx-0024", "text": "SHOPPERS DRUG MART #2825 -$125.28", "label": "health"}
+{"id": "tx-0025", "text": "E-TRANSFER RENT BLOOR PROPERTY MGMT -$1,673.32", "label": "rent"}
+{"id": "tx-0026", "text": "WINNERS 6333 -$100.74", "label": "shopping"}
+{"id": "tx-0027", "text": "PRESTO AUTOLOAD -$4.11", "label": "transport"}
+{"id": "tx-0028", "text": "ONLINE BANKING TRANSFER 4404 -$62.08", "label": "transfer"}
+{"id": "tx-0029", "text": "CANADIAN TIRE #6149 -$345.01", "label": "shopping"}
+{"id": "tx-0030", "text": "GREEN P PARKING 8545 -$63.26", "label": "transport"}
+{"id": "tx-0031", "text": "AIR CANADA 7581 -$597.94", "label": "travel"}
+{"id": "tx-0032", "text": "UNIQLO 1796 -$384.96", "label": "shopping"}
+{"id": "tx-0033", "text": "NO FRILLS 1203 -$105.33", "label": "groceries"}
+{"id": "tx-0034", "text": "UBER *EATS -$12.80", "label": "dining"}
+{"id": "tx-0035", "text": "ONLINE BANKING TRANSFER 8891 -$2,849.40", "label": "transfer"}
+{"id": "tx-0036", "text": "TFR TO SAVINGS 1252 -$1,861.50", "label": "transfer"}
+{"id": "tx-0037", "text": "GREEN P PARKING 4232 -$58.41", "label": "transport"}
+{"id": "tx-0038", "text": "SHOPPERS DRUG MART #1989 -$297.99", "label": "health"}
+{"id": "tx-0039", "text": "GOODLIFE FITNESS -$33.08", "label": "health"}
+{"id": "tx-0040", "text": "SQ *LAKESHORE CAFE -$45.16", "label": "dining"}
+{"id": "tx-0041", "text": "VIA RAIL 8559 -$350.88", "label": "travel"}
+{"id": "tx-0042", "text": "CRA GST/HST CREDIT +$3,865.17", "label": "income"}
+{"id": "tx-0043", "text": "CRA GST/HST CREDIT +$2,321.75", "label": "income"}
+{"id": "tx-0044", "text": "SHELL 3750 -$52.82", "label": "transport"}
+{"id": "tx-0045", "text": "CRA GST/HST CREDIT +$3,464.89", "label": "income"}
+{"id": "tx-0046", "text": "ENBRIDGE GAS -$83.98", "label": "utilities"}
+{"id": "tx-0047", "text": "DR MAPLE DENTAL -$238.71", "label": "health"}
+{"id": "tx-0048", "text": "DR QUEEN DENTAL -$287.30", "label": "health"}
+{"id": "tx-0049", "text": "DR NORTHSTAR DENTAL -$72.37", "label": "health"}
+{"id": "tx-0050", "text": "BELL CANADA -$84.96", "label": "utilities"}
+{"id": "tx-0051", "text": "TFR TO SAVINGS 7955 -$2,408.95", "label": "transfer"}
+{"id": "tx-0052", "text": "SQ *SUMMIT CAFE -$71.28", "label": "dining"}
+{"id": "tx-0053", "text": "BELL CANADA -$213.61", "label": "utilities"}
+{"id": "tx-0054", "text": "CINEPLEX 6585 -$66.19", "label": "entertainment"}
+{"id": "tx-0055", "text": "SQ *HARBOUR CAFE -$89.41", "label": "dining"}
+{"id": "tx-0056", "text": "NO FRILLS 9779 -$180.33", "label": "groceries"}
+{"id": "tx-0057", "text": "LYFT *RIDE -$63.47", "label": "transport"}
+{"id": "tx-0058", "text": "TICKETMASTER*BLOOR -$28.34", "label": "entertainment"}
+{"id": "tx-0059", "text": "WHOLE FOODS MKT 1783 -$168.65", "label": "groceries"}
+{"id": "tx-0060", "text": "PETRO-CANADA 3291 -$5.58", "label": "transport"}
+{"id": "tx-0061", "text": "ROGERS *8311 -$208.01", "label": "utilities"}
+{"id": "tx-0062", "text": "STEAM PURCHASE -$126.79", "label": "entertainment"}
+{"id": "tx-0063", "text": "WHOLE FOODS MKT 5896 -$150.81", "label": "groceries"}
+{"id": "tx-0064", "text": "E-TRANSFER FROM HARBOUR +$2,374.12", "label": "income"}
+{"id": "tx-0065", "text": "PAYROLL DEPOSIT HARBOUR INC +$2,673.36", "label": "income"}
+{"id": "tx-0066", "text": "PRESTO AUTOLOAD -$59.96", "label": "transport"}
+{"id": "tx-0067", "text": "PIZZA PIZZA 1111 -$62.68", "label": "dining"}
+{"id": "tx-0068", "text": "E-TRANSFER FROM BLOOR +$521.61", "label": "income"}
+{"id": "tx-0069", "text": "ROGERS *791 -$151.70", "label": "utilities"}
+{"id": "tx-0070", "text": "PAYROLL DEPOSIT RIVERSIDE INC +$1,569.89", "label": "income"}
+{"id": "tx-0071", "text": "DIRECT DEP RIVERSIDE CORP +$2,281.81", "label": "income"}
+{"id": "tx-0072", "text": "PHYSIO BLOOR CLINIC -$263.95", "label": "health"}
+{"id": "tx-0073", "text": "RENT PAYMENT UNIT 3419 -$1,433.13", "label": "rent"}
+{"id": "tx-0074", "text": "DOORDASH*PINE -$10.24", "label": "dining"}
+{"id": "tx-0075", "text": "BELL CANADA -$187.28", "label": "utilities"}
+{"id": "tx-0076", "text": "STARBUCKS 6099 -$25.77", "label": "dining"}
+{"id": "tx-0077", "text": "PETRO-CANADA 3697 -$39.64", "label": "transport"}
+{"id": "tx-0078", "text": "REXALL 3765 -$214.25", "label": "health"}
+{"id": "tx-0079", "text": "E-TRANSFER FROM SUMMIT +$1,063.40", "label": "income"}
+{"id": "tx-0080", "text": "CINEPLEX 6095 -$57.32", "label": "entertainment"}
+{"id": "tx-0081", "text": "GOODLIFE FITNESS -$104.80", "label": "health"}
+{"id": "tx-0082", "text": "TFR TO TFSA -$382.91", "label": "transfer"}
+{"id": "tx-0083", "text": "TORONTO HYDRO -$99.82", "label": "utilities"}
+{"id": "tx-0084", "text": "SHELL 2222 -$81.16", "label": "transport"}
+{"id": "tx-0085", "text": "APPLE.COM/BILL -$18.41", "label": "subscriptions"}
+{"id": "tx-0086", "text": "E-TRANSFER FROM NORTHSTAR +$1,388.34", "label": "income"}
+{"id": "tx-0087", "text": "VIA RAIL 7068 -$434.98", "label": "travel"}
+{"id": "tx-0088", "text": "WHOLE FOODS MKT 1551 -$32.17", "label": "groceries"}
+{"id": "tx-0089", "text": "TORONTO HYDRO -$139.83", "label": "utilities"}
+{"id": "tx-0090", "text": "BOWLERO 6944 -$97.04", "label": "entertainment"}
+{"id": "tx-0091", "text": "FARM BOY 4006 -$213.69", "label": "groceries"}
+{"id": "tx-0092", "text": "E-TRANSFER RENT KING PROPERTY MGMT -$2,784.82", "label": "rent"}
+{"id": "tx-0093", "text": "APPLE.COM/BILL -$12.25", "label": "subscriptions"}
+{"id": "tx-0094", "text": "DIRECT DEP PINE CORP +$3,434.35", "label": "income"}
+{"id": "tx-0095", "text": "E-TRANSFER RENT MAPLE PROPERTY MGMT -$2,446.24", "label": "rent"}
+{"id": "tx-0096", "text": "DIRECT DEP RIVERSIDE CORP +$1,258.15", "label": "income"}
+{"id": "tx-0097", "text": "SHOPPERS DRUG MART #7180 -$167.40", "label": "health"}
+{"id": "tx-0098", "text": "CANADIAN TIRE #5142 -$589.68", "label": "shopping"}
+{"id": "tx-0099", "text": "TICKETMASTER*SUMMIT -$148.52", "label": "entertainment"}
+{"id": "tx-0100", "text": "NO FRILLS 333 -$143.22", "label": "groceries"}
+{"id": "tx-0101", "text": "PREAUTH RENT 2774 MAPLE APTS -$1,343.62", "label": "rent"}
+{"id": "tx-0102", "text": "CANADIAN TIRE #4719 -$154.42", "label": "shopping"}
+{"id": "tx-0103", "text": "E-TRANSFER RENT HARBOUR PROPERTY MGMT -$1,467.81", "label": "rent"}
+{"id": "tx-0104", "text": "SHOPPERS DRUG MART #4412 -$288.84", "label": "health"}
+{"id": "tx-0105", "text": "CRA GST/HST CREDIT +$4,066.10", "label": "income"}
+{"id": "tx-0106", "text": "E-TRANSFER RENT HARBOUR PROPERTY MGMT -$1,201.82", "label": "rent"}
+{"id": "tx-0107", "text": "AMAZON.CA*LAKESHORE -$307.63", "label": "shopping"}
+{"id": "tx-0108", "text": "ENBRIDGE GAS -$59.99", "label": "utilities"}
+{"id": "tx-0109", "text": "STARBUCKS 6645 -$7.58", "label": "dining"}
+{"id": "tx-0110", "text": "METRO 5084 TORONTO -$32.32", "label": "groceries"}
+{"id": "tx-0111", "text": "DIRECT DEP SUMMIT CORP +$3,280.81", "label": "income"}
+{"id": "tx-0112", "text": "MARRIOTT LAKESHORE -$1,035.89", "label": "travel"}
+{"id": "tx-0113", "text": "SPOTIFY P817 -$20.68", "label": "subscriptions"}
+{"id": "tx-0114", "text": "PORTER AIRLINES -$1,281.05", "label": "travel"}
+{"id": "tx-0115", "text": "PAYROLL DEPOSIT KING INC +$631.86", "label": "income"}
+{"id": "tx-0116", "text": "NO FRILLS 6009 -$92.21", "label": "groceries"}
+{"id": "tx-0117", "text": "PHYSIO MAPLE CLINIC -$190.86", "label": "health"}
+{"id": "tx-0118", "text": "SPOTIFY P8116 -$5.08", "label": "subscriptions"}
+{"id": "tx-0119", "text": "SQ *BLOOR CAFE -$11.91", "label": "dining"}
+{"id": "tx-0120", "text": "PAYROLL DEPOSIT LAKESHORE INC +$3,455.95", "label": "income"}
+{"id": "tx-0121", "text": "E-TRANSFER RENT KING PROPERTY MGMT -$2,457.71", "label": "rent"}
+{"id": "tx-0122", "text": "GOODLIFE FITNESS -$147.87", "label": "health"}
+{"id": "tx-0123", "text": "APPLE.COM/BILL -$20.82", "label": "subscriptions"}
+{"id": "tx-0124", "text": "TORONTO HYDRO -$112.99", "label": "utilities"}
+{"id": "tx-0125", "text": "DISNEY PLUS -$19.19", "label": "subscriptions"}
+{"id": "tx-0126", "text": "FRESHCO #1093 -$70.10", "label": "groceries"}
+{"id": "tx-0127", "text": "NETFLIX.COM -$12.27", "label": "subscriptions"}
+{"id": "tx-0128", "text": "CRA GST/HST CREDIT +$2,118.72", "label": "income"}
+{"id": "tx-0129", "text": "PIZZA PIZZA 3364 -$88.12", "label": "dining"}
+{"id": "tx-0130", "text": "SHOPPERS DRUG MART #4844 -$30.33", "label": "health"}
+{"id": "tx-0131", "text": "E-TRANSFER FROM SUMMIT +$1,118.37", "label": "income"}
+{"id": "tx-0132", "text": "TORONTO HYDRO -$71.18", "label": "utilities"}
+{"id": "tx-0133", "text": "CRA GST/HST CREDIT +$2,653.13", "label": "income"}
+{"id": "tx-0134", "text": "OPENAI *CHATGPT -$22.58", "label": "subscriptions"}
+{"id": "tx-0135", "text": "BELL CANADA -$45.46", "label": "utilities"}
+{"id": "tx-0136", "text": "FRESHCO #7485 -$76.90", "label": "groceries"}
+{"id": "tx-0137", "text": "PETRO-CANADA 5735 -$32.08", "label": "transport"}
+{"id": "tx-0138", "text": "CINEPLEX 5417 -$127.48", "label": "entertainment"}
+{"id": "tx-0139", "text": "STARBUCKS 292 -$25.78", "label": "dining"}
+{"id": "tx-0140", "text": "DOORDASH*QUEEN -$10.57", "label": "dining"}
+{"id": "tx-0141", "text": "WINNERS 890 -$71.81", "label": "shopping"}
+{"id": "tx-0142", "text": "APPLE.COM/BILL -$29.28", "label": "subscriptions"}
+{"id": "tx-0143", "text": "CANADIAN TIRE #5270 -$466.63", "label": "shopping"}
+{"id": "tx-0144", "text": "AMAZON.CA*BLOOR -$334.95", "label": "shopping"}
+{"id": "tx-0145", "text": "AIR CANADA 910 -$675.14", "label": "travel"}
+{"id": "tx-0146", "text": "GREEN P PARKING 4789 -$7.51", "label": "transport"}
+{"id": "tx-0147", "text": "DIRECT DEP RIVERSIDE CORP +$1,917.98", "label": "income"}
+{"id": "tx-0148", "text": "PREAUTH RENT 4290 LAKESHORE APTS -$1,890.56", "label": "rent"}
+{"id": "tx-0149", "text": "ROGERS *8016 -$187.15", "label": "utilities"}
+{"id": "tx-0150", "text": "STARBUCKS 2748 -$21.88", "label": "dining"}
+{"id": "tx-0151", "text": "PHYSIO RIVERSIDE CLINIC -$272.63", "label": "health"}
+{"id": "tx-0152", "text": "GOODLIFE FITNESS -$64.18", "label": "health"}
+{"id": "tx-0153", "text": "STARBUCKS 5702 -$11.83", "label": "dining"}
+{"id": "tx-0154", "text": "ROGERS *4332 -$84.47", "label": "utilities"}
+{"id": "tx-0155", "text": "WHOLE FOODS MKT 6863 -$99.85", "label": "groceries"}
+{"id": "tx-0156", "text": "DIRECT DEP LAKESHORE CORP +$1,618.99", "label": "income"}
+{"id": "tx-0157", "text": "FRESHCO #4646 -$213.38", "label": "groceries"}
+{"id": "tx-0158", "text": "GREEN P PARKING 8347 -$60.93", "label": "transport"}
+{"id": "tx-0159", "text": "TORONTO HYDRO -$124.60", "label": "utilities"}
+{"id": "tx-0160", "text": "GOOGLE *YOUTUBE PREMIUM -$26.22", "label": "subscriptions"}
+{"id": "tx-0161", "text": "NO FRILLS 628 -$160.45", "label": "groceries"}
+{"id": "tx-0162", "text": "PHYSIO MAPLE CLINIC -$29.36", "label": "health"}
+{"id": "tx-0163", "text": "E-TRANSFER FROM KING +$3,354.12", "label": "income"}
+{"id": "tx-0164", "text": "ENBRIDGE GAS -$253.82", "label": "utilities"}
+{"id": "tx-0165", "text": "SQ *NORTHSTAR CAFE -$51.43", "label": "dining"}
+{"id": "tx-0166", "text": "LOBLAWS #2158 -$131.72", "label": "groceries"}
+{"id": "tx-0167", "text": "WHOLE FOODS MKT 5077 -$143.43", "label": "groceries"}
+{"id": "tx-0168", "text": "E-TRANSFER FROM NORTHSTAR +$574.37", "label": "income"}
+{"id": "tx-0169", "text": "DIRECT DEP LAKESHORE CORP +$1,171.97", "label": "income"}
+{"id": "tx-0170", "text": "TFR TO SAVINGS 271 -$939.49", "label": "transfer"}
+{"id": "tx-0171", "text": "DR KING DENTAL -$146.79", "label": "health"}
+{"id": "tx-0172", "text": "CITY OF TORONTO WATER -$251.34", "label": "utilities"}
+{"id": "tx-0173", "text": "PORTER AIRLINES -$108.76", "label": "travel"}
+{"id": "tx-0174", "text": "GOODLIFE FITNESS -$74.53", "label": "health"}
+{"id": "tx-0175", "text": "WINNERS 3815 -$32.05", "label": "shopping"}
+{"id": "tx-0176", "text": "PLAYSTATION NETWORK -$37.73", "label": "entertainment"}
+{"id": "tx-0177", "text": "RENT PAYMENT UNIT 8371 -$1,548.87", "label": "rent"}
+{"id": "tx-0178", "text": "ROGERS *3277 -$142.33", "label": "utilities"}
+{"id": "tx-0179", "text": "PREAUTH RENT 1885 QUEEN APTS -$2,042.80", "label": "rent"}
+{"id": "tx-0180", "text": "PRESTO AUTOLOAD -$86.76", "label": "transport"}
+{"id": "tx-0181", "text": "FARM BOY 2498 -$26.14", "label": "groceries"}
+{"id": "tx-0182", "text": "FARM BOY 2425 -$25.63", "label": "groceries"}
+{"id": "tx-0183", "text": "NO FRILLS 6544 -$199.12", "label": "groceries"}
+{"id": "tx-0184", "text": "CINEPLEX 1400 -$56.09", "label": "entertainment"}
+{"id": "tx-0185", "text": "GREEN P PARKING 8698 -$5.93", "label": "transport"}
+{"id": "tx-0186", "text": "DISNEY PLUS -$29.62", "label": "subscriptions"}
+{"id": "tx-0187", "text": "REXALL 1885 -$30.85", "label": "health"}
+{"id": "tx-0188", "text": "UBER *EATS -$52.26", "label": "dining"}
+{"id": "tx-0189", "text": "BELL CANADA -$220.84", "label": "utilities"}
+{"id": "tx-0190", "text": "AMAZON.CA*RIVERSIDE -$127.08", "label": "shopping"}
+{"id": "tx-0191", "text": "E-TRANSFER FROM PINE +$1,720.57", "label": "income"}
+{"id": "tx-0192", "text": "SHOPPERS DRUG MART #6830 -$245.05", "label": "health"}
+{"id": "tx-0193", "text": "AMAZON.CA*MAPLE -$284.86", "label": "shopping"}
+{"id": "tx-0194", "text": "METRO 3293 TORONTO -$199.20", "label": "groceries"}
+{"id": "tx-0195", "text": "STEAM PURCHASE -$144.08", "label": "entertainment"}
+{"id": "tx-0196", "text": "TFR TO SAVINGS 4395 -$2,776.47", "label": "transfer"}
+{"id": "tx-0197", "text": "E-TRANSFER RENT NORTHSTAR PROPERTY MGMT -$1,241.24", "label": "rent"}
+{"id": "tx-0198", "text": "TORONTO HYDRO -$249.86", "label": "utilities"}
+{"id": "tx-0199", "text": "WINNERS 7144 -$90.03", "label": "shopping"}
+{"id": "tx-0200", "text": "REXALL 242 -$248.24", "label": "health"}
+{"id": "tx-0201", "text": "LYFT *RIDE -$82.23", "label": "transport"}
+{"id": "tx-0202", "text": "DR NORTHSTAR DENTAL -$157.47", "label": "health"}
+{"id": "tx-0203", "text": "BEST BUY #4151 -$50.06", "label": "shopping"}
+{"id": "tx-0204", "text": "FRESHCO #9153 -$81.78", "label": "groceries"}
+{"id": "tx-0205", "text": "AMAZON.CA*LAKESHORE -$379.27", "label": "shopping"}
+{"id": "tx-0206", "text": "TORONTO HYDRO -$257.46", "label": "utilities"}
+{"id": "tx-0207", "text": "REXALL 3937 -$129.72", "label": "health"}
+{"id": "tx-0208", "text": "ONLINE BANKING TRANSFER 8923 -$2,350.26", "label": "transfer"}
+{"id": "tx-0209", "text": "PREAUTH RENT 4677 QUEEN APTS -$1,655.03", "label": "rent"}
+{"id": "tx-0210", "text": "RENT PAYMENT UNIT 4365 -$1,946.98", "label": "rent"}
+{"id": "tx-0211", "text": "PRESTO AUTOLOAD -$28.88", "label": "transport"}
+{"id": "tx-0212", "text": "ONLINE BANKING TRANSFER 5446 -$1,218.41", "label": "transfer"}
+{"id": "tx-0213", "text": "CITY OF TORONTO WATER -$182.92", "label": "utilities"}
+{"id": "tx-0214", "text": "SQ *MAPLE CAFE -$12.80", "label": "dining"}
+{"id": "tx-0215", "text": "REXALL 7444 -$19.79", "label": "health"}
+{"id": "tx-0216", "text": "E-TRANSFER RENT MAPLE PROPERTY MGMT -$1,522.27", "label": "rent"}
+{"id": "tx-0217", "text": "ONLINE BANKING TRANSFER 1330 -$1,562.37", "label": "transfer"}
+{"id": "tx-0218", "text": "PETRO-CANADA 9980 -$74.30", "label": "transport"}
+{"id": "tx-0219", "text": "NETFLIX.COM -$22.74", "label": "subscriptions"}
+{"id": "tx-0220", "text": "TICKETMASTER*PINE -$57.60", "label": "entertainment"}
+{"id": "tx-0221", "text": "NO FRILLS 4276 -$137.88", "label": "groceries"}
+{"id": "tx-0222", "text": "SPOTIFY P286 -$15.22", "label": "subscriptions"}
+{"id": "tx-0223", "text": "TICKETMASTER*NORTHSTAR -$38.48", "label": "entertainment"}
+{"id": "tx-0224", "text": "PHYSIO NORTHSTAR CLINIC -$127.19", "label": "health"}
+{"id": "tx-0225", "text": "IKEA 9113 -$387.84", "label": "shopping"}
+{"id": "tx-0226", "text": "SQ *SUMMIT CAFE -$63.80", "label": "dining"}
+{"id": "tx-0227", "text": "WINNERS 5139 -$572.48", "label": "shopping"}
+{"id": "tx-0228", "text": "RENT PAYMENT UNIT 9381 -$1,903.94", "label": "rent"}
+{"id": "tx-0229", "text": "METRO 3330 TORONTO -$164.25", "label": "groceries"}
+{"id": "tx-0230", "text": "TORONTO HYDRO -$133.23", "label": "utilities"}
+{"id": "tx-0231", "text": "DOORDASH*PINE -$43.64", "label": "dining"}
+{"id": "tx-0232", "text": "PRESTO AUTOLOAD -$53.74", "label": "transport"}
+{"id": "tx-0233", "text": "GOOGLE *YOUTUBE PREMIUM -$20.55", "label": "subscriptions"}
+{"id": "tx-0234", "text": "BOWLERO 2912 -$58.71", "label": "entertainment"}
+{"id": "tx-0235", "text": "LYFT *RIDE -$13.01", "label": "transport"}
+{"id": "tx-0236", "text": "REXALL 5041 -$252.49", "label": "health"}
+{"id": "tx-0237", "text": "FRESHCO #5253 -$139.57", "label": "groceries"}
+{"id": "tx-0238", "text": "GOOGLE *YOUTUBE PREMIUM -$22.21", "label": "subscriptions"}
+{"id": "tx-0239", "text": "GREEN P PARKING 3738 -$40.21", "label": "transport"}
+{"id": "tx-0240", "text": "BELL CANADA -$87.99", "label": "utilities"}
+{"id": "tx-0241", "text": "CANADIAN TIRE #2663 -$223.21", "label": "shopping"}
+{"id": "tx-0242", "text": "PRESTO AUTOLOAD -$84.32", "label": "transport"}
+{"id": "tx-0243", "text": "NETFLIX.COM -$14.75", "label": "subscriptions"}
+{"id": "tx-0244", "text": "PHYSIO SUMMIT CLINIC -$98.00", "label": "health"}
+{"id": "tx-0245", "text": "BELL CANADA -$138.29", "label": "utilities"}
+{"id": "tx-0246", "text": "REXALL 482 -$188.72", "label": "health"}
+{"id": "tx-0247", "text": "GOODLIFE FITNESS -$230.96", "label": "health"}
+{"id": "tx-0248", "text": "REXALL 7853 -$39.27", "label": "health"}
+{"id": "tx-0249", "text": "SHELL 7154 -$11.44", "label": "transport"}
+{"id": "tx-0250", "text": "PHYSIO MAPLE CLINIC -$19.87", "label": "health"}
+{"id": "tx-0251", "text": "UBER *TRIP -$10.36", "label": "transport"}
+{"id": "tx-0252", "text": "E-TRANSFER FROM MAPLE +$3,642.57", "label": "income"}
+{"id": "tx-0253", "text": "TFR TO SAVINGS 3273 -$2,946.10", "label": "transfer"}
+{"id": "tx-0254", "text": "DR KING DENTAL -$27.13", "label": "health"}
+{"id": "tx-0255", "text": "BOWLERO 4232 -$55.34", "label": "entertainment"}
+{"id": "tx-0256", "text": "TFR TO TFSA -$799.78", "label": "transfer"}
+{"id": "tx-0257", "text": "REXALL 9797 -$187.83", "label": "health"}
+{"id": "tx-0258", "text": "ROGERS *6199 -$83.77", "label": "utilities"}
+{"id": "tx-0259", "text": "BEST BUY #4657 -$538.50", "label": "shopping"}
+{"id": "tx-0260", "text": "SHELL 1985 -$7.47", "label": "transport"}
+{"id": "tx-0261", "text": "PLAYSTATION NETWORK -$91.21", "label": "entertainment"}
+{"id": "tx-0262", "text": "UBER *EATS -$67.46", "label": "dining"}
+{"id": "tx-0263", "text": "STEAM PURCHASE -$90.83", "label": "entertainment"}
+{"id": "tx-0264", "text": "STEAM PURCHASE -$42.21", "label": "entertainment"}
+{"id": "tx-0265", "text": "TFR TO SAVINGS 4955 -$798.27", "label": "transfer"}
+{"id": "tx-0266", "text": "OPENAI *CHATGPT -$23.68", "label": "subscriptions"}
+{"id": "tx-0267", "text": "ENBRIDGE GAS -$177.64", "label": "utilities"}
+{"id": "tx-0268", "text": "CANADIAN TIRE #6065 -$89.63", "label": "shopping"}
+{"id": "tx-0269", "text": "CITY OF TORONTO WATER -$51.97", "label": "utilities"}
+{"id": "tx-0270", "text": "TFR TO TFSA -$1,593.11", "label": "transfer"}
+{"id": "tx-0271", "text": "DIRECT DEP QUEEN CORP +$1,474.50", "label": "income"}
+{"id": "tx-0272", "text": "PRESTO AUTOLOAD -$79.22", "label": "transport"}
+{"id": "tx-0273", "text": "PRESTO AUTOLOAD -$68.09", "label": "transport"}
+{"id": "tx-0274", "text": "SHOPPERS DRUG MART #1143 -$262.42", "label": "health"}
+{"id": "tx-0275", "text": "PREAUTH RENT 4429 MAPLE APTS -$1,295.42", "label": "rent"}
+{"id": "tx-0276", "text": "CRA GST/HST CREDIT +$2,030.64", "label": "income"}
+{"id": "tx-0277", "text": "E-TRANSFER FROM HARBOUR +$3,823.66", "label": "income"}
+{"id": "tx-0278", "text": "LOBLAWS #8808 -$98.23", "label": "groceries"}
+{"id": "tx-0279", "text": "ENBRIDGE GAS -$42.72", "label": "utilities"}
+{"id": "tx-0280", "text": "DIRECT DEP SUMMIT CORP +$1,078.12", "label": "income"}
+{"id": "tx-0281", "text": "INTERAC E-TRF 2961 TO BLOOR -$962.68", "label": "transfer"}
+{"id": "tx-0282", "text": "RENT PAYMENT UNIT 894 -$2,416.18", "label": "rent"}
+{"id": "tx-0283", "text": "FRESHCO #7254 -$31.50", "label": "groceries"}
+{"id": "tx-0284", "text": "GOOGLE *YOUTUBE PREMIUM -$29.92", "label": "subscriptions"}
+{"id": "tx-0285", "text": "E-TRANSFER RENT NORTHSTAR PROPERTY MGMT -$1,770.38", "label": "rent"}
+{"id": "tx-0286", "text": "PORTER AIRLINES -$431.10", "label": "travel"}
+{"id": "tx-0287", "text": "E-TRANSFER FROM LAKESHORE +$1,452.91", "label": "income"}
+{"id": "tx-0288", "text": "TORONTO HYDRO -$77.35", "label": "utilities"}
+{"id": "tx-0289", "text": "ENBRIDGE GAS -$82.23", "label": "utilities"}
+{"id": "tx-0290", "text": "WINNERS 9950 -$235.12", "label": "shopping"}
+{"id": "tx-0291", "text": "DISNEY PLUS -$16.80", "label": "subscriptions"}
+{"id": "tx-0292", "text": "PAYROLL DEPOSIT SUMMIT INC +$4,027.22", "label": "income"}
+{"id": "tx-0293", "text": "CITY OF TORONTO WATER -$126.14", "label": "utilities"}
+{"id": "tx-0294", "text": "TFR TO SAVINGS 9360 -$476.56", "label": "transfer"}
+{"id": "tx-0295", "text": "LOBLAWS #1847 -$205.43", "label": "groceries"}
+{"id": "tx-0296", "text": "TICKETMASTER*MAPLE -$15.83", "label": "entertainment"}
+{"id": "tx-0297", "text": "PORTER AIRLINES -$1,052.56", "label": "travel"}
+{"id": "tx-0298", "text": "PIZZA PIZZA 6054 -$74.31", "label": "dining"}
+{"id": "tx-0299", "text": "PAYROLL DEPOSIT NORTHSTAR INC +$1,261.65", "label": "income"}

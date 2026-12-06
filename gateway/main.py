@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
@@ -30,6 +32,8 @@ from .router import NoRouteError, Router, UnknownModelError
 from .schemas import ChatRequest
 
 log = logging.getLogger("gateway")
+
+UI_DIR = Path(__file__).parent / "ui"
 
 
 def openai_error(status: int, message: str, type_: str, details: list[str] | None = None) -> JSONResponse:
@@ -56,6 +60,12 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         app.state.log.close()
 
     app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+
+    app.mount("/ui", StaticFiles(directory=UI_DIR, html=True), name="ui")
+
+    @app.get("/", include_in_schema=False)
+    async def index():
+        return RedirectResponse("/ui/")
 
     @app.get("/health")
     async def health():

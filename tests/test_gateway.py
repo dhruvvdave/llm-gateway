@@ -255,3 +255,14 @@ def test_hidden_reasoning_tokens_count_as_output(env):
     fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(200, json=body))
     gw = ask(client, model="strong").json()["x_gateway"]
     assert gw["shadow_cost_usd"] == pytest.approx((18 * 0.30 + 197 * 2.50) / 1e6)
+
+
+def test_ui_is_served(env):
+    client, _, _ = env
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code in (302, 307) and r.headers["location"] == "/ui/"
+    page = client.get("/ui/")
+    assert page.status_code == 200 and 'id="composer"' in page.text
+    assert client.get("/ui/app.js").status_code == 200
+    assert client.get("/ui/app.css").status_code == 200
+

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Header, Query, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -99,10 +99,6 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                 for name, p in settings.providers.items()
             },
         }
-
-    @app.get("/admin/requests")
-    async def recent_requests(request: Request, limit: int = Query(default=25, ge=1, le=200)):
-        return {"data": await request.app.state.log.recent(limit)}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(

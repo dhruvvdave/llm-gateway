@@ -262,16 +262,7 @@ def test_ui_is_served(env):
     r = client.get("/", follow_redirects=False)
     assert r.status_code in (302, 307) and r.headers["location"] == "/ui/"
     page = client.get("/ui/")
-    assert page.status_code == 200 and "llm-gateway" in page.text
+    assert page.status_code == 200 and 'id="composer"' in page.text
     assert client.get("/ui/app.js").status_code == 200
     assert client.get("/ui/app.css").status_code == 200
 
-
-def test_admin_requests_newest_first(env):
-    client, _, _ = env
-    assert client.get("/admin/requests").json() == {"data": []}
-    ask(client, model="strong", headers={"x-run-tag": "a"})
-    ask(client, model="fast", headers={"x-run-tag": "b"})
-    rows = client.get("/admin/requests?limit=1").json()["data"]
-    assert len(rows) == 1 and rows[0]["run_tag"] == "b" and rows[0]["served_model"] == "fast"
-    assert client.get("/admin/requests?limit=0").status_code == 422

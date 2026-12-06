@@ -48,18 +48,6 @@ class RequestLog:
         self._conn.execute(sql, values)
         self._conn.commit()
 
-    async def recent(self, limit: int = 50) -> list[dict]:
-        """Newest rows first, for the UI. Reads under the write lock so they never interleave with an insert."""
-        async with self._lock:
-            rows = await asyncio.to_thread(
-                self.query,
-                "SELECT id, ts, policy, requested_model, served_model, provider, status, attempts, cache_hit,"
-                " latency_ms, prompt_tokens, completion_tokens, shadow_cost_usd, run_tag, error"
-                " FROM requests ORDER BY id DESC LIMIT ?",
-                (limit,),
-            )
-        return [dict(r) for r in rows]
-
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         self._conn.row_factory = sqlite3.Row
         return list(self._conn.execute(sql, params))

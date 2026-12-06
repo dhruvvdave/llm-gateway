@@ -3,72 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>llm-gateway</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='5' fill='%23d9480f'/></svg>">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap">
+<meta name="color-scheme" content="light dark">
+<title>Gateway</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<main>
-  <header class="mast">
-    <h1>llm-gateway</h1>
-    <p class="sub">Send a prompt, see which model answered and what it would have cost.</p>
-  </header>
-
-  <form id="ask" class="block" autocomplete="off">
-    <label class="label" for="prompt">Prompt</label>
-    <textarea id="prompt" rows="4" placeholder="Categorize: LOBLAWS #1123 -$86.12" required></textarea>
-    <div class="controls">
-      <label>model
-        <select id="model"><option value="auto">auto</option></select>
-      </label>
-      <label id="policy-wrap">policy
-        <select id="policy">
-          <option value="">default</option>
-          <option value="fixed">fixed</option>
-          <option value="rules">rules</option>
-          <option value="cascade">cascade</option>
-        </select>
-      </label>
-      <label class="check"><input type="checkbox" id="bypass" checked> skip cache</label>
-      <button type="submit" id="send">Send <kbd>⌘↵</kbd></button>
-    </div>
+<div id="stage" class="stage">
+<div class="glow" aria-hidden="true"></div>
+<main class="panel">
+  <ol id="thread" class="thread" aria-live="polite"></ol>
+  <form id="composer" class="composer" autocomplete="off">
+    <select id="route" class="route" aria-label="Model">
+      <option value="auto">Auto</option>
+    </select>
+    <textarea id="input" rows="1" placeholder="Ask anything" aria-label="Message"></textarea>
+    <button id="send" class="send" type="submit" aria-label="Send" disabled>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
+    </button>
   </form>
-
-  <section id="result" class="block" hidden aria-live="polite">
-    <div class="label">Answer</div>
-    <div id="answer" class="answer"></div>
-    <dl id="facts" class="facts"></dl>
-    <ol id="trace" class="trace"></ol>
-  </section>
-
-  <section class="block">
-    <div class="label">Providers <span id="default-policy" class="muted"></span></div>
-    <table class="grid" id="providers">
-      <thead><tr><th>name</th><th>state</th><th class="num">rpm</th><th class="num">rpd</th><th class="num">tpm</th></tr></thead>
-      <tbody></tbody>
-    </table>
-  </section>
-
-  <section class="block">
-    <div class="label">Recent requests <span id="totals" class="muted"></span></div>
-    <table class="grid" id="requests">
-      <thead><tr><th>time</th><th>policy</th><th>served</th><th class="num">ms</th><th class="num">cost</th></tr></thead>
-      <tbody></tbody>
-    </table>
-    <p id="empty" class="muted" hidden>No requests yet.</p>
-  </section>
-
-  <footer class="foot">
-    <a href="/admin/status">/admin/status</a>
-    <a href="/admin/requests">/admin/requests</a>
-    <a href="/metrics">/metrics</a>
-    <a href="/docs">/docs</a>
-    <a href="http://localhost:3000">grafana</a>
-  </footer>
 </main>
+</div>
+<button id="reset" class="reset" type="button" hidden>New chat</button>
 <script src="app.js"></script>
 </body>
 </html>

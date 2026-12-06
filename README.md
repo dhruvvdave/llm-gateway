@@ -28,7 +28,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
-| Web UI | A single page at http://localhost:8000: send a prompt, pick a model or policy, and see the answer, served model, latency, shadow cost and routing trace. Also shows provider quota and the last 15 requests. Plain HTML/CSS/JS served by the gateway, no build step. |
+| Web UI | A chat page at http://localhost:8000. Pick Auto, Auto with a policy, or one model; each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
 | Evals | 300 synthetic bank transactions in 12 categories; a script that scores each policy on accuracy, cost and latency, caching results so daily caps are never paid twice. |
 | Load testing | Locust against a mock provider with configurable latency, error rate and rate limiting, so free tiers are never hammered. |
@@ -67,8 +67,8 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
 `x-run-tag` (label in the request log), `x-cache: bypass`.
 
-Open http://localhost:8000 for the web UI. Requests you send from it carry the run tag `ui`, and it skips
-the cache unless you untick **skip cache**. `GET /admin/requests?limit=25` returns the newest request-log rows as JSON.
+Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
+can leave them out of eval results.
 
 Grafana is at http://localhost:3000 (dashboard **LLM Gateway**). Provider health, breaker state and quota use
 are at `GET /admin/status`.

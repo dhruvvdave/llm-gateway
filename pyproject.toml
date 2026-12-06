@@ -18,6 +18,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "locust>=2.29"]
 [tool.setuptools]
 packages = ["gateway", "mock_provider"]
 
+[tool.setuptools.package-data]
+gateway = ["ui/*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

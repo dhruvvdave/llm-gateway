@@ -62,7 +62,7 @@ models:
 
   strong:
     provider: gemini
-    upstream: gemini-flash-latest
+    upstream: gemini-3.5-flash-lite
     tier: 2
     price: {input: 0.30, output: 2.50}
     # Gemini Flash "thinks" before answering by default, which is slow and burns output tokens.

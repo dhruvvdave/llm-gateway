@@ -71,7 +71,7 @@ def test_direct_model_and_shadow_cost(env):
     assert gw["served_model"] == "strong" and gw["provider"] == "gemini"
     # 100 in at $0.30/M + 20 out at $2.50/M
     assert gw["shadow_cost_usd"] == pytest.approx((100 * 0.30 + 20 * 2.50) / 1e6)
-    assert fake.calls == [("generativelanguage.googleapis.com", "gemini-flash-latest")]
+    assert fake.calls == [("generativelanguage.googleapis.com", "gemini-3.5-flash-lite")]
 
 
 def test_unknown_model_404(env):

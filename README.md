@@ -28,7 +28,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
-| Web UI | A chat page at http://localhost:8000. Pick Auto, Auto with a policy, or one model; each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
+| Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
 | Evals | 300 synthetic bank transactions in 12 categories; a script that scores each policy on accuracy, cost and latency, caching results so daily caps are never paid twice. |
 | Load testing | Locust against a mock provider with configurable latency, error rate and rate limiting, so free tiers are never hammered. |

@@ -3,27 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <title>Gateway</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<div id="stage" class="stage">
-<div class="glow" aria-hidden="true"></div>
-<main class="panel">
-  <ol id="thread" class="thread" aria-live="polite"></ol>
-  <form id="composer" class="composer" autocomplete="off">
-    <select id="route" class="route" aria-label="Model">
-      <option value="auto">Auto</option>
-    </select>
-    <textarea id="input" rows="1" placeholder="Ask anything" aria-label="Message"></textarea>
-    <button id="send" class="send" type="submit" aria-label="Send" disabled>
-      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
-    </button>
-  </form>
-</main>
+<div class="column">
+  <h1>Gateway</h1>
+  <div id="stage" class="stage">
+    <div class="glow" aria-hidden="true"></div>
+    <main class="panel">
+      <ol id="thread" class="thread" aria-live="polite"></ol>
+      <form id="composer" class="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="Ask anything" aria-label="Message"></textarea>
+        <button id="send" class="send" type="submit" aria-label="Send" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
+        </button>
+      </form>
+    </main>
+  </div>
 </div>
-<button id="reset" class="reset" type="button" hidden>New chat</button>
+
+<div class="corner">
+  <button id="more" class="more" type="button" aria-label="Settings" aria-haspopup="menu" aria-expanded="false">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r="1.6"/><circle cx="10" cy="10" r="1.6"/><circle cx="16" cy="10" r="1.6"/></svg>
+  </button>
+  <div id="menu" class="menu" role="menu" hidden>
+    <div id="routes"></div>
+    <hr>
+    <button id="reset" type="button" role="menuitem">New chat</button>
+  </div>
+</div>
 <script src="app.js"></script>
 </body>
 </html>

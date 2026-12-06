@@ -1,35 +1,18 @@
 :root {
-  --bg: #f5f5f7;
-  --glass: rgb(255 255 255 / 0.72);
-  --edge: rgb(0 0 0 / 0.08);
-  --text: #1d1d1f;
-  --secondary: #6e6e73;
-  --tertiary: #a1a1a6;
-  --bubble: rgb(0 0 0 / 0.05);
-  --accent: #0071e3;
-  --red: #d70015;
-  --shadow: 0 0.5px 0 rgb(255 255 255 / 0.6) inset, 0 24px 64px -16px rgb(0 0 0 / 0.18), 0 2px 8px rgb(0 0 0 / 0.04);
+  --bg: #050508;
+  --glass: rgb(30 30 34 / 0.62);
+  --edge: rgb(255 255 255 / 0.1);
+  --text: #f5f5f7;
+  --secondary: #98989d;
+  --tertiary: #636366;
+  --fill: rgb(255 255 255 / 0.08);
+  --accent: #0a84ff;
+  --red: #ff453a;
+  --shadow: 0 0.5px 0 rgb(255 255 255 / 0.1) inset, 0 30px 80px -20px rgb(0 0 0 / 0.8);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
-  --wash:
-    radial-gradient(60vw 50vh at 20% 10%, rgb(255 159 10 / 0.08), transparent 70%),
-    radial-gradient(60vw 50vh at 85% 90%, rgb(10 132 255 / 0.09), transparent 70%);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #000;
-    --glass: rgb(36 36 38 / 0.72);
-    --edge: rgb(255 255 255 / 0.1);
-    --text: #f5f5f7;
-    --secondary: #98989d;
-    --tertiary: #636366;
-    --bubble: rgb(255 255 255 / 0.08);
-    --accent: #0a84ff;
-    --red: #ff453a;
-    --shadow: 0 0.5px 0 rgb(255 255 255 / 0.08) inset, 0 24px 64px -16px rgb(0 0 0 / 0.7);
-    --wash: radial-gradient(70vw 60vh at 50% 100%, rgb(10 132 255 / 0.1), transparent 70%);
-  }
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -40,29 +23,40 @@ body {
   display: grid;
   place-items: center;
   padding: 24px 16px;
-  background: var(--wash), var(--bg);
+  background:
+    radial-gradient(55vw 45vh at 15% 0%, rgb(94 92 230 / 0.38), transparent 70%),
+    radial-gradient(50vw 45vh at 90% 15%, rgb(191 90 242 / 0.26), transparent 70%),
+    radial-gradient(60vw 50vh at 75% 100%, rgb(255 55 95 / 0.2), transparent 70%),
+    radial-gradient(55vw 45vh at 10% 95%, rgb(10 132 255 / 0.28), transparent 70%),
+    var(--bg);
+  background-attachment: fixed;
   color: var(--text);
   font: 15px/1.47 var(--font);
   letter-spacing: -0.01em;
   -webkit-font-smoothing: antialiased;
 }
 
-.panel {
-  position: relative;
+.column {
   display: flex;
   flex-direction: column;
-  width: 100%;
-  max-height: min(760px, calc(100dvh - 48px));
-  border-radius: 26px;
-  background: var(--glass);
-  border: 0.5px solid var(--edge);
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(40px) saturate(180%);
-  -webkit-backdrop-filter: blur(40px) saturate(180%);
+  align-items: center;
+  gap: 22px;
+  width: min(680px, 100%);
+  max-height: calc(100dvh - 48px);
+}
+
+h1 {
+  margin: 0;
+  font: 600 34px/1.1 var(--display);
+  letter-spacing: -0.025em;
+  background: linear-gradient(100deg, #fff 30%, #d6c8ff 60%, #ffc2d1 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 /* Siri-style glow behind the panel while a reply is on its way. */
-.stage { position: relative; width: min(680px, 100%); }
+.stage { position: relative; display: flex; width: 100%; min-height: 0; }
 .glow {
   position: absolute;
   inset: 4px;
@@ -72,9 +66,26 @@ body {
   opacity: 0;
   transition: opacity 0.5s ease;
 }
-.stage.busy .glow { opacity: 0.45; animation: spin 3s linear infinite; }
+.stage.busy .glow { opacity: 0.5; animation: spin 3s linear infinite; }
 @property --angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 @keyframes spin { to { --angle: 360deg; } }
+
+.panel, .menu {
+  background: var(--glass);
+  border: 0.5px solid var(--edge);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(40px) saturate(180%);
+  -webkit-backdrop-filter: blur(40px) saturate(180%);
+}
+
+.panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: min(720px, calc(100dvh - 120px));
+  border-radius: 26px;
+}
 
 .thread {
   flex: 1 1 auto;
@@ -96,7 +107,7 @@ body {
   max-width: 80%;
   padding: 8px 14px;
   border-radius: 18px;
-  background: var(--bubble);
+  background: var(--fill);
 }
 
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -123,7 +134,7 @@ details dl {
   margin: 8px 0 0;
   padding: 10px 12px;
   border-radius: 10px;
-  background: var(--bubble);
+  background: var(--fill);
   color: var(--secondary);
 }
 details dt { color: var(--tertiary); line-height: 18px; }
@@ -133,29 +144,15 @@ details dd { margin: 0; white-space: pre-line; font: 11px/18px var(--mono); over
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 10px 10px 10px 12px;
+  padding: 10px 10px 10px 18px;
 }
 .thread:not(:empty) + .composer { border-top: 0.5px solid var(--edge); }
-
-.route {
-  flex: none;
-  height: 32px;
-  padding: 0 24px 0 12px;
-  border: 0;
-  border-radius: 16px;
-  background: var(--bubble) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238e8e93' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center / 9px;
-  color: var(--secondary);
-  font: 500 13px var(--font);
-  appearance: none;
-  field-sizing: content;
-  cursor: pointer;
-}
 
 textarea {
   flex: 1;
   min-height: 32px;
   max-height: 200px;
-  padding: 6px 4px;
+  padding: 6px 0;
   border: 0;
   background: none;
   color: inherit;
@@ -165,7 +162,9 @@ textarea {
 }
 textarea::placeholder { color: var(--tertiary); }
 
-.send {
+button { font: inherit; color: inherit; cursor: pointer; }
+
+.send, .more {
   flex: none;
   display: grid;
   place-items: center;
@@ -174,32 +173,56 @@ textarea::placeholder { color: var(--tertiary); }
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--accent);
-  cursor: pointer;
-  transition: opacity 0.2s, transform 0.1s;
 }
+
+.send { background: var(--accent); transition: opacity 0.2s, transform 0.1s; }
 .send:active { transform: scale(0.92); }
 .send:disabled { opacity: 0.25; cursor: default; }
 .send svg { width: 16px; height: 16px; fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
-.route:focus-visible, .send:focus-visible, .reset:focus-visible, summary:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent);
+.corner { position: fixed; top: 16px; right: 16px; }
+
+.more { background: none; color: var(--secondary); }
+.more:hover, .more[aria-expanded="true"] { background: var(--fill); color: var(--text); }
+.more svg { width: 18px; height: 18px; fill: currentColor; }
+
+.menu {
+  position: absolute;
+  top: 40px;
+  right: 0;
+  width: 210px;
+  padding: 6px;
+  border-radius: 14px;
+  transform-origin: top right;
+  animation: pop 0.16s ease-out;
+}
+@keyframes pop { from { opacity: 0; transform: scale(0.96); } }
+.menu[hidden] { display: none; }
+
+.menu .heading { padding: 6px 10px 3px; color: var(--tertiary); font-size: 11px; font-weight: 600; }
+.menu hr { margin: 5px 10px; border: 0; border-top: 0.5px solid var(--edge); }
+.menu button {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 5px 10px 5px 26px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  font-size: 13px;
+  text-align: left;
+}
+.menu button:hover, .menu button:focus-visible { background: var(--accent); outline: none; }
+.menu button[aria-checked="true"]::before { content: "✓"; position: absolute; left: 10px; font-size: 12px; }
+
+.send:focus-visible, .more:focus-visible, summary:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--accent) 50%, transparent);
   outline-offset: 1px;
 }
 
-.reset {
-  position: fixed;
-  top: 16px;
-  right: 16px;
-  padding: 6px 12px;
-  border: 0;
-  border-radius: 14px;
-  background: none;
-  color: var(--secondary);
-  font: 13px var(--font);
-  cursor: pointer;
+@media (max-width: 560px) {
+  h1 { font-size: 28px; }
 }
-.reset:hover { background: var(--bubble); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }

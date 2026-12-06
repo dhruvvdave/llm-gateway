@@ -2,10 +2,11 @@
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), thread = $("thread"), form = $("composer");
-const input = $("input"), send = $("send"), route = $("route"), reset = $("reset");
+const input = $("input"), send = $("send"), more = $("more"), menu = $("menu"), routes = $("routes");
 
 let history = [];
 let busy = false;
+let route = localStorage.getItem("route") || "auto"; // "auto", "auto:<policy>" or a model name
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -17,36 +18,64 @@ function el(tag, cls, text) {
 const usd = (v) => (v ? "$" + (v < 0.001 ? v.toPrecision(2) : v.toFixed(4)) : "$0");
 const ms = (v) => (v >= 1000 ? (v / 1000).toFixed(1) + " s" : Math.round(v) + " ms");
 
-// Route menu: Auto (the gateway's default policy), Auto with a named policy, or one model directly.
-async function loadRoutes() {
-  const { data } = await (await fetch("/v1/models")).json();
-  const auto = el("optgroup");
-  auto.label = "Routing";
-  for (const p of ["rules", "cascade", "fixed"]) {
-    const o = el("option", null, "Auto · " + p);
-    o.value = "auto:" + p;
-    auto.append(o);
-  }
-  const direct = el("optgroup");
-  direct.label = "Model";
-  const models = data.filter((m) => m.id !== "auto" && m.available);
-  const real = models.filter((m) => m.owned_by !== "mock"); // mock only shows on the load-test gateway
-  for (const m of real.length ? real : models) {
-    const o = el("option", null, m.id);
-    o.value = m.id;
-    direct.append(o);
-  }
-  route.append(auto, direct);
-  fitRoute();
+// Settings menu
+
+function choice(label, value) {
+  const b = el("button", null, label);
+  b.type = "button";
+  b.setAttribute("role", "menuitemradio");
+  b.setAttribute("aria-checked", String(value === route));
+  b.addEventListener("click", () => {
+    route = value;
+    localStorage.setItem("route", value);
+    for (const o of routes.querySelectorAll("button")) o.setAttribute("aria-checked", String(o === b));
+    toggleMenu(false);
+  });
+  return b;
 }
 
-// Size the route pill to the chosen option (Safari has no field-sizing yet).
-function fitRoute() {
-  if (CSS.supports("field-sizing", "content")) return;
-  const ctx = (fitRoute.c ||= document.createElement("canvas").getContext("2d"));
-  ctx.font = getComputedStyle(route).font;
-  route.style.width = Math.ceil(ctx.measureText(route.selectedOptions[0].text).width) + 36 + "px";
+async function loadRoutes() {
+  const { data } = await (await fetch("/v1/models")).json();
+  const models = data.filter((m) => m.id !== "auto" && m.available);
+  const real = models.filter((m) => m.owned_by !== "mock"); // mock only shows on the load-test gateway
+  const list = real.length ? real : models;
+  if (route !== "auto" && !route.startsWith("auto:") && !list.some((m) => m.id === route)) route = "auto";
+
+  routes.append(el("div", "heading", "Routing"), choice("Auto", "auto"));
+  for (const p of ["rules", "cascade", "fixed"]) routes.append(choice("Auto · " + p, "auto:" + p));
+  routes.append(el("div", "heading", "Model"));
+  for (const m of list) routes.append(choice(m.id, m.id));
 }
+
+function toggleMenu(open = menu.hidden) {
+  menu.hidden = !open;
+  more.setAttribute("aria-expanded", String(open));
+  if (open) (menu.querySelector('[aria-checked="true"]') || menu.querySelector("button")).focus();
+}
+
+more.addEventListener("click", () => toggleMenu());
+document.addEventListener("click", (e) => {
+  if (!menu.hidden && !e.target.closest(".corner")) toggleMenu(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (menu.hidden) return;
+  if (e.key === "Escape") { toggleMenu(false); more.focus(); }
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const items = [...menu.querySelectorAll("button")];
+    const i = items.indexOf(document.activeElement) + (e.key === "ArrowDown" ? 1 : -1);
+    items[(i + items.length) % items.length].focus();
+  }
+});
+
+$("reset").addEventListener("click", () => {
+  history = [];
+  thread.replaceChildren();
+  toggleMenu(false);
+  input.focus();
+});
+
+// Conversation
 
 function grow() {
   input.style.height = "auto";
@@ -57,7 +86,6 @@ function grow() {
 function add(node) {
   thread.append(node);
   thread.scrollTop = thread.scrollHeight;
-  reset.hidden = false;
   return node;
 }
 
@@ -85,7 +113,7 @@ async function ask(text) {
   const reply = add(el("li", "pending"));
   reply.append(el("div", "text", "Thinking"));
 
-  const [model, policy] = route.value.split(":");
+  const [model, policy] = route.split(":");
   const headers = { "content-type": "application/json", "x-run-tag": "ui" };
   if (policy) headers["x-routing-policy"] = policy;
 
@@ -122,7 +150,6 @@ form.addEventListener("submit", (e) => {
 });
 
 input.addEventListener("input", grow);
-route.addEventListener("change", fitRoute);
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -130,13 +157,5 @@ input.addEventListener("keydown", (e) => {
   }
 });
 
-reset.addEventListener("click", () => {
-  history = [];
-  thread.replaceChildren();
-  reset.hidden = true;
-  input.focus();
-});
-
-fitRoute();
-loadRoutes().catch(() => {});
+loadRoutes().catch(() => routes.append(choice("Auto", "auto")));
 input.focus();

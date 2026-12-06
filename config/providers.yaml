@@ -65,6 +65,9 @@ models:
     upstream: gemini-flash-latest
     tier: 2
     price: {input: 0.30, output: 2.50}
+    # Gemini Flash "thinks" before answering by default, which is slow and burns output tokens.
+    # Low effort is plenty for classification. A request can still override it.
+    params: {reasoning_effort: low}
 
   big-open:
     provider: groq

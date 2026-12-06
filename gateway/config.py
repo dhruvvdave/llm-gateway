@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+_PLACEHOLDERS = ("your-", "your_", "<", "changeme", "xxx", "sk-...", "todo")
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 
@@ -33,7 +34,13 @@ class ProviderConfig:
 
     @property
     def api_key(self) -> str | None:
-        return os.environ.get(self.api_key_env) if self.api_key_env else None
+        """The key, or None if it is missing, blank, a comment, or an obvious placeholder."""
+        if not self.api_key_env:
+            return None
+        value = (os.environ.get(self.api_key_env) or "").strip().strip("'\"")
+        if not value or value.startswith("#") or value.lower().startswith(_PLACEHOLDERS):
+            return None
+        return value
 
     @property
     def configured(self) -> bool:
@@ -49,6 +56,7 @@ class ModelConfig:
     tier: int
     price_input: float  # USD per 1M tokens
     price_output: float
+    params: dict[str, Any] = field(default_factory=dict)  # defaults sent upstream, e.g. reasoning_effort
 
 
 @dataclass
@@ -84,6 +92,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             tier=int(m.get("tier", 0)),
             price_input=float(m.get("price", {}).get("input", 0)),
             price_output=float(m.get("price", {}).get("output", 0)),
+            params=m.get("params") or {},
         )
         for name, m in raw["models"].items()
     }

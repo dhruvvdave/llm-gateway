@@ -214,3 +214,44 @@ def test_cascade_does_not_rerun_a_model_it_fell_back_to(env):
     assert r.json()["x_gateway"]["served_model"] == "strong"
     gemini_calls = [c for c in fake.calls if c[0] == "generativelanguage.googleapis.com"]
     assert len(gemini_calls) == 1
+
+
+@pytest.mark.parametrize("value", ["", "   ", "# https://console.groq.com/keys", "your-groq-key", "<key>"])
+def test_blank_or_placeholder_key_counts_as_missing(env, monkeypatch, value):
+    client, _, _ = env
+    monkeypatch.setenv("GROQ_API_KEY", value)
+    assert client.get("/admin/status").json()["providers"]["groq"]["configured"] is False
+
+
+def test_timeout_fails_over_without_retrying(env):
+    client, fake, _ = env
+
+    def slow(body):
+        raise httpx.ReadTimeout("slow")
+
+    fake.set("generativelanguage.googleapis.com", slow)
+    r = ask(client, model="strong")
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "big-open"
+    assert gw["attempts"] == 2  # one timeout on gemini, no retry, then groq
+    assert "timeout after" in gw["trace"][0]
+
+
+def test_model_params_sent_upstream_and_client_can_override(env):
+    client, fake, _ = env
+    sent = []
+    fake.set("generativelanguage.googleapis.com",
+             lambda b: (sent.append(b), httpx.Response(200, json=completion("ok")))[1])
+    ask(client, model="strong")
+    ask(client, "other", model="strong", reasoning_effort="high")
+    assert sent[0]["reasoning_effort"] == "low"
+    assert sent[1]["reasoning_effort"] == "high"
+
+
+def test_hidden_reasoning_tokens_count_as_output(env):
+    client, fake, _ = env
+    body = completion("ok", prompt_tokens=18, completion_tokens=26)
+    body["usage"]["total_tokens"] = 215  # Gemini: thinking tokens only appear in the total
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(200, json=body))
+    gw = ask(client, model="strong").json()["x_gateway"]
+    assert gw["shadow_cost_usd"] == pytest.approx((18 * 0.30 + 197 * 2.50) / 1e6)

@@ -139,7 +139,7 @@ price of higher tail latency.
 ## Tests
 
 ```bash
-pytest -q        # 24 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 32 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 ruff check .
 ```
 

@@ -245,12 +245,18 @@ class Router:
                     result = await self.client.chat(provider, model, payload)
                 except ProviderError as e:
                     metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                    kind = "rate_limited" if e.status == 429 else ("timeout_or_network" if e.status is None else f"http_{e.status}")
+                    kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
                     metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
                     errors.append(f"{name} attempt {attempt + 1}: {e}")
                     if e.status == 429:
                         # Don't hammer a rate-limited provider; cool it down and move to the next model.
                         quota.cooldown(e.retry_after or 30)
+                        break
+                    if e.is_timeout:
+                        # A slow provider is likely to be slow again: count it against the breaker and
+                        # move to the next model instead of making the client wait another full timeout.
+                        breaker.record_failure()
+                        metrics.BREAKER_OPEN.labels(provider.name).set(1 if breaker.state.value == "open" else 0)
                         break
                     breaker.record_failure()
                     metrics.BREAKER_OPEN.labels(provider.name).set(1 if breaker.state.value == "open" else 0)

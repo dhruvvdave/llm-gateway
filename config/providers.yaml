@@ -1,0 +1,131 @@
+# Provider and model catalogue for the gateway.
+#
+# Every provider here speaks the OpenAI chat-completions API, so one client covers all of them.
+# Free-tier limits and model IDs drift. Check each provider's console before trusting these numbers,
+# and edit this file rather than the code.
+#
+# Prices are the providers' public PAID prices in USD per 1M tokens. We never pay them on the free
+# tier; the gateway uses them to compute "shadow cost": what each request would have cost.
+
+providers:
+  ollama:
+    base_url: ${OLLAMA_BASE_URL:-http://ollama:11434/v1}
+    api_key_env: null            # local, no key
+    timeout_s: 60
+    limits: {}                   # no quota on your own laptop
+
+  groq:
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    timeout_s: 30
+    limits:                      # free tier, per model in reality; tracked per provider here (conservative)
+      rpm: 30
+      rpd: 1000
+      tpm: 6000
+
+  gemini:
+    base_url: https://generativelanguage.googleapis.com/v1beta/openai
+    api_key_env: GEMINI_API_KEY
+    timeout_s: 60
+    limits:
+      rpm: 10
+      rpd: 250
+      tpm: 250000
+
+  openrouter:
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    timeout_s: 60
+    limits:
+      rpm: 20
+      rpd: 50
+
+  mock:
+    base_url: ${MOCK_BASE_URL:-http://mock:9000/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {}
+
+# Logical models the client can ask for. "tier" orders models from cheapest/weakest (0) to strongest.
+models:
+  local-small:
+    provider: ollama
+    upstream: qwen2.5:1.5b
+    tier: 0
+    price: {input: 0.0, output: 0.0}
+
+  fast:
+    provider: groq
+    upstream: llama-3.1-8b-instant
+    tier: 1
+    price: {input: 0.05, output: 0.08}
+
+  strong:
+    provider: gemini
+    upstream: gemini-flash-latest
+    tier: 2
+    price: {input: 0.30, output: 2.50}
+
+  big-open:
+    provider: groq
+    upstream: openai/gpt-oss-120b
+    tier: 2
+    price: {input: 0.15, output: 0.60}
+
+  backup:
+    provider: openrouter
+    upstream: meta-llama/llama-3.3-70b-instruct:free
+    tier: 2
+    price: {input: 0.13, output: 0.40}   # shadow price of the paid variant
+
+  # Mock models for load tests and failure injection. Priced like real tiers so cost numbers are meaningful.
+  mock-small:
+    provider: mock
+    upstream: mock-small
+    tier: 0
+    price: {input: 0.05, output: 0.08}
+  mock-large:
+    provider: mock
+    upstream: mock-large
+    tier: 2
+    price: {input: 0.30, output: 2.50}
+
+# If a model's provider fails or is out of quota, try these next, in order.
+fallbacks:
+  local-small: [fast, backup]
+  fast: [local-small, backup]
+  strong: [big-open, backup, fast]
+  big-open: [strong, backup, fast]
+  backup: [fast, local-small]
+  mock-small: [mock-large]
+  mock-large: [mock-small]
+
+routing:
+  # Policy used when the client sends model="auto". One of: fixed, rules, cascade.
+  default_policy: ${ROUTING_POLICY:-rules}
+  fixed:
+    model: strong
+  rules:
+    # First matching rule wins. Conditions: max_prompt_tokens, task (from the x-task header or metadata).
+    - when: {task: classify, max_prompt_tokens: 800}
+      model: fast
+    - when: {max_prompt_tokens: 300}
+      model: local-small
+    - when: {}
+      model: strong
+  cascade:
+    # Try cheap first; escalate if the answer looks unsure.
+    steps: [fast, strong]
+    min_confidence: 0.7
+
+reliability:
+  retries: 2
+  backoff_base_s: 0.25
+  breaker:
+    failure_threshold: 5        # consecutive failures before opening
+    reset_after_s: 30           # how long to stay open before a half-open probe
+
+cache:
+  enabled: true
+  ttl_s: 3600
+  max_entries: 5000

@@ -1,0 +1,50 @@
+# Config for load tests and offline eval dry runs: only the mock provider, no API keys, no quotas.
+# Used by `docker compose --profile loadtest` (GATEWAY_CONFIG=config/mock.yaml).
+
+providers:
+  mock:
+    base_url: ${MOCK_BASE_URL:-http://mock:9000/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {}
+
+models:
+  mock-small:
+    provider: mock
+    upstream: mock-small
+    tier: 0
+    price: {input: 0.05, output: 0.08}
+  mock-large:
+    provider: mock
+    upstream: mock-large
+    tier: 2
+    price: {input: 0.30, output: 2.50}
+
+fallbacks:
+  mock-small: [mock-large]
+  mock-large: [mock-small]
+
+routing:
+  default_policy: ${ROUTING_POLICY:-cascade}
+  fixed:
+    model: mock-large
+  rules:
+    - when: {task: classify, max_prompt_tokens: 800}
+      model: mock-small
+    - when: {}
+      model: mock-large
+  cascade:
+    steps: [mock-small, mock-large]
+    min_confidence: 0.7
+
+reliability:
+  retries: 2
+  backoff_base_s: 0.05
+  breaker:
+    failure_threshold: 5
+    reset_after_s: 10
+
+cache:
+  enabled: true
+  ttl_s: 3600
+  max_entries: 5000

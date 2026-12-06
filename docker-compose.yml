@@ -1,0 +1,68 @@
+# Default stack:   docker compose up -d        (gateway + Ollama + Prometheus + Grafana)
+# Load-test stack: docker compose --profile loadtest up -d   (adds the mock provider and a mock-only gateway on :8001)
+
+services:
+  gateway:
+    build: .
+    ports: ["8000:8000"]
+    env_file: [{path: .env, required: false}]
+    environment:
+      GATEWAY_CONFIG: config/providers.yaml
+      GATEWAY_DB: /data/requests.db
+      OLLAMA_BASE_URL: http://ollama:11434/v1
+      MOCK_BASE_URL: http://mock:9000/v1
+    volumes: [gateway-data:/data]
+    depends_on: [ollama]
+
+  ollama:
+    image: ollama/ollama:latest
+    ports: ["11434:11434"]
+    volumes: [ollama-models:/root/.ollama]
+
+  # Pulls the small local model once, then exits.
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on: [ollama]
+    environment: {OLLAMA_HOST: "ollama:11434"}
+    entrypoint: ["ollama", "pull", "qwen2.5:1.5b"]
+    restart: "no"
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports: ["9090:9090"]
+    volumes: [./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus]
+
+  mock:
+    profiles: [loadtest]
+    build: .
+    command: ["uvicorn", "mock_provider.app:app", "--host", "0.0.0.0", "--port", "9000"]
+    ports: ["9000:9000"]
+    environment:
+      MOCK_LATENCY_MS: "300"
+      MOCK_ERROR_RATE: "0.0"
+
+  gateway-mock:
+    profiles: [loadtest]
+    build: .
+    ports: ["8001:8000"]
+    environment:
+      GATEWAY_CONFIG: config/mock.yaml
+      GATEWAY_DB: /data/requests-mock.db
+      MOCK_BASE_URL: http://mock:9000/v1
+    volumes: [gateway-data:/data]
+    depends_on: [mock]
+
+volumes:
+  gateway-data:
+  ollama-models:

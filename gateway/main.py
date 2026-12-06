@@ -1,0 +1,153 @@
+"""FastAPI app: an OpenAI-compatible gateway.
+
+Run with: uvicorn --factory gateway.main:create_app
+
+Point any OpenAI SDK at http://localhost:8000/v1 and use model="auto" (routed by policy) or a logical
+model name from config/providers.yaml.
+
+Headers the gateway understands:
+    x-routing-policy: fixed | rules | cascade   (overrides the default for model="auto")
+    x-task:           task hint for the rules policy, e.g. "classify"
+    x-run-tag:        label stored with the request log row (groups eval / load-test runs)
+    x-cache: bypass   skip the response cache (evals use this so policies don't share answers)
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from . import metrics
+from .cache import ResponseCache
+from .config import Settings, load_settings
+from .providers import ProviderClient
+from .router import NoRouteError, Router, UnknownModelError
+from .schemas import ChatRequest
+
+log = logging.getLogger("gateway")
+
+
+def openai_error(status: int, message: str, type_: str, details: list[str] | None = None) -> JSONResponse:
+    body = {"error": {"message": message, "type": type_}}
+    if details:
+        body["error"]["details"] = details
+    return JSONResponse(status_code=status, content=body)
+
+
+def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    settings = settings or load_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        from .storage import RequestLog
+
+        client = httpx.AsyncClient(transport=transport, limits=httpx.Limits(max_connections=200))
+        cache_cfg = settings.cache
+        cache = ResponseCache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
+        app.state.router = Router(settings, ProviderClient(client), cache)
+        app.state.log = RequestLog(settings.db_path)
+        yield
+        await client.aclose()
+        app.state.log.close()
+
+    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/metrics")
+    async def prometheus_metrics():
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    @app.get("/v1/models")
+    async def list_models():
+        data = [{"id": "auto", "object": "model", "owned_by": "gateway"}]
+        data += [
+            {"id": m.name, "object": "model", "owned_by": m.provider,
+             "available": settings.providers[m.provider].configured}
+            for m in settings.models.values()
+        ]
+        return {"object": "list", "data": data}
+
+    @app.get("/admin/status")
+    async def status(request: Request):
+        r: Router = request.app.state.router
+        return {
+            "default_policy": r.default_policy(),
+            "providers": {
+                name: {
+                    "configured": p.configured,
+                    "breaker": r.breakers[name].state.value,
+                    "quota": r.quotas[name].snapshot(),
+                }
+                for name, p in settings.providers.items()
+            },
+        }
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(
+        req: ChatRequest,
+        request: Request,
+        x_routing_policy: str | None = Header(default=None),
+        x_task: str | None = Header(default=None),
+        x_run_tag: str | None = Header(default=None),
+        x_cache: str | None = Header(default=None),
+    ):
+        if req.stream:
+            return openai_error(400, "streaming is not supported yet; send stream=false", "invalid_request_error")
+
+        router: Router = request.app.state.router
+        payload = req.model_dump(exclude_none=True)
+        policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
+
+        try:
+            res = await router.route(payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass")
+        except UnknownModelError as e:
+            return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")
+        except ValueError as e:
+            return openai_error(400, str(e), "invalid_request_error")
+        except NoRouteError as e:
+            metrics.REQUESTS.labels(policy_label, "none", "none", "error").inc()
+            await request.app.state.log.write(
+                policy=policy_label, requested_model=req.model, served_model=None, provider=None, status="error",
+                attempts=len(e.errors), cache_hit=0, latency_ms=0.0, prompt_tokens=0, completion_tokens=0,
+                shadow_cost_usd=0.0, run_tag=x_run_tag, error="; ".join(e.errors)[:2000],
+            )
+            return openai_error(503, str(e), "upstream_unavailable", e.errors)
+
+        metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, "ok").inc()
+        metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000)
+        metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
+        metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
+        metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
+
+        await request.app.state.log.write(
+            policy=res.policy, requested_model=res.requested_model, served_model=res.served_model,
+            provider=res.provider, status="ok", attempts=res.attempts, cache_hit=int(res.cache_hit),
+            latency_ms=res.latency_ms, prompt_tokens=res.prompt_tokens, completion_tokens=res.completion_tokens,
+            shadow_cost_usd=res.shadow_cost_usd, run_tag=x_run_tag, error=None,
+        )
+
+        body = dict(res.body)
+        body["model"] = res.served_model
+        body["x_gateway"] = {
+            "policy": res.policy,
+            "requested_model": res.requested_model,
+            "served_model": res.served_model,
+            "provider": res.provider,
+            "attempts": res.attempts,
+            "cache_hit": res.cache_hit,
+            "latency_ms": round(res.latency_ms, 1),
+            "shadow_cost_usd": res.shadow_cost_usd,
+            "trace": res.trace,
+        }
+        return JSONResponse(body, headers={"x-gateway-model": res.served_model, "x-gateway-policy": res.policy})
+
+    return app
+

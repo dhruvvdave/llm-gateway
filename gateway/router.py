@@ -1,0 +1,282 @@
+"""Routing policies, fallback chains, retries, breakers and quotas.
+
+Request flow:
+    choose policy -> pick first model -> call_with_fallback(model)
+        for each candidate (model, then its fallbacks):
+            skip if provider unconfigured / breaker open / out of quota
+            try up to 1 + retries times with backoff on retryable errors
+    cascade only: if the cheap answer looks unsure, run call_with_fallback on the next step.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import metrics
+from .breaker import CircuitBreaker
+from .cache import ResponseCache
+from .config import ModelConfig, Settings
+from .pricing import estimate_tokens, shadow_cost
+from .providers import ProviderClient, ProviderError, UpstreamResult
+from .quota import QuotaTracker
+
+POLICIES = ("fixed", "rules", "cascade")
+
+
+class NoRouteError(Exception):
+    """Every candidate model was unavailable or failed."""
+
+    def __init__(self, message: str, errors: list[str]):
+        super().__init__(message)
+        self.errors = errors
+
+
+class UnknownModelError(Exception):
+    pass
+
+
+@dataclass
+class RouteResult:
+    body: dict[str, Any]
+    policy: str
+    requested_model: str
+    served_model: str
+    provider: str
+    attempts: int
+    cache_hit: bool
+    prompt_tokens: int
+    completion_tokens: int
+    shadow_cost_usd: float
+    latency_ms: float = 0.0
+    trace: list[str] = field(default_factory=list)
+
+
+def prompt_text(messages: list[dict]) -> str:
+    parts = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            parts.append(c)
+        elif isinstance(c, list):  # multimodal parts
+            parts.extend(p.get("text", "") for p in c if isinstance(p, dict))
+    return "\n".join(parts)
+
+
+_HEDGES = re.compile(r"\b(not sure|unsure|i don't know|i do not know|cannot determine|can't determine|unclear)\b", re.IGNORECASE)
+
+
+def answer_confidence(body: dict) -> float:
+    """Confidence of an answer, used by the cascade policy.
+
+    1. If the answer is JSON with a numeric "confidence" field, use it (the eval prompts ask for this).
+    2. Otherwise fall back to a hedge-phrase heuristic.
+    """
+    try:
+        content = body["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        return 0.0
+    match = re.search(r"\{.*\}", content, re.DOTALL)
+    if match:
+        try:
+            conf = json.loads(match.group(0)).get("confidence")
+            if isinstance(conf, (int, float)):
+                return max(0.0, min(1.0, float(conf)))
+        except (json.JSONDecodeError, AttributeError):
+            pass
+    if not content.strip():
+        return 0.0
+    return 0.3 if _HEDGES.search(content) else 0.9
+
+
+class Router:
+    def __init__(self, settings: Settings, client: ProviderClient, cache: ResponseCache | None = None, sleep=asyncio.sleep):
+        self.s = settings
+        self.client = client
+        self.cache = cache
+        self.sleep = sleep
+        b = settings.reliability.get("breaker", {})
+        self.breakers = {
+            name: CircuitBreaker(failure_threshold=b.get("failure_threshold", 5), reset_after_s=b.get("reset_after_s", 30))
+            for name in settings.providers
+        }
+        self.quotas = {
+            name: QuotaTracker(rpm=p.limits.get("rpm"), rpd=p.limits.get("rpd"), tpm=p.limits.get("tpm"))
+            for name, p in settings.providers.items()
+        }
+        self.retries = int(settings.reliability.get("retries", 2))
+        self.backoff = float(settings.reliability.get("backoff_base_s", 0.25))
+
+    # ---------- policy selection ----------
+
+    def default_policy(self) -> str:
+        return self.s.routing.get("default_policy") or "rules"
+
+    def pick_by_rules(self, prompt_tokens: int, task: str | None) -> str:
+        for rule in self.s.routing.get("rules", []):
+            cond = rule.get("when") or {}
+            if "task" in cond and cond["task"] != task:
+                continue
+            if "max_prompt_tokens" in cond and prompt_tokens > cond["max_prompt_tokens"]:
+                continue
+            return rule["model"]
+        raise NoRouteError("no routing rule matched", [])
+
+    # ---------- public entry ----------
+
+    async def route(
+        self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True
+    ) -> RouteResult:
+        started = time.perf_counter()
+        requested = payload.get("model") or "auto"
+        messages = payload["messages"]
+        est_tokens = estimate_tokens(prompt_text(messages))
+        task = task or (payload.get("metadata") or {}).get("task")
+        payload = {**payload, "_use_cache": use_cache}
+
+        if requested != "auto":
+            if requested not in self.s.models:
+                raise UnknownModelError(requested)
+            policy = "direct"
+            result = await self.call_with_fallback(requested, payload, est_tokens)
+        else:
+            policy = policy or self.default_policy()
+            if policy == "fixed":
+                result = await self.call_with_fallback(self.s.routing["fixed"]["model"], payload, est_tokens)
+            elif policy == "rules":
+                result = await self.call_with_fallback(self.pick_by_rules(est_tokens, task), payload, est_tokens)
+            elif policy == "cascade":
+                result = await self.run_cascade(payload, est_tokens)
+            else:
+                raise ValueError(f"unknown policy {policy!r}; use one of {POLICIES}")
+
+        result.policy = policy
+        result.requested_model = requested
+        result.latency_ms = (time.perf_counter() - started) * 1000
+        return result
+
+    async def run_cascade(self, payload: dict, est_tokens: int) -> RouteResult:
+        cfg = self.s.routing.get("cascade", {})
+        steps: list[str] = cfg.get("steps", [])
+        threshold = float(cfg.get("min_confidence", 0.7))
+        total_cost, total_attempts, trace = 0.0, 0, []
+        last: RouteResult | None = None
+        served: set[str] = set()
+        for i, model in enumerate(steps):
+            if model in served:
+                continue  # an earlier step already fell back to this model; don't pay for it twice
+            try:
+                res = await self.call_with_fallback(model, payload, est_tokens)
+            except NoRouteError as e:
+                trace.extend(e.errors)
+                continue
+            total_cost += res.shadow_cost_usd
+            total_attempts += res.attempts
+            trace.extend(res.trace)
+            last = res
+            served.add(res.served_model)
+            conf = answer_confidence(res.body)
+            trace.append(f"cascade:{res.served_model}:confidence={conf:.2f}")
+            remaining = [m for m in steps[i + 1 :] if m not in served]
+            if conf >= threshold or not remaining:
+                break
+            metrics.ESCALATIONS.labels(res.served_model, remaining[0]).inc()
+        if last is None:
+            raise NoRouteError("cascade: every step failed", trace)
+        # The cascade pays for every step it ran, not just the last one.
+        last.shadow_cost_usd = total_cost
+        last.attempts = total_attempts
+        last.trace = trace
+        return last
+
+    # ---------- fallback, retries, breaker, quota ----------
+
+    def candidates(self, model: str) -> list[str]:
+        seen, out = set(), []
+        for m in [model, *self.s.fallbacks.get(model, [])]:
+            if m in self.s.models and m not in seen:
+                seen.add(m)
+                out.append(m)
+        return out
+
+    async def call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        errors: list[str] = []
+        attempts = 0
+        for name in self.candidates(model_name):
+            model = self.s.models[name]
+            provider = self.s.providers[model.provider]
+            if not provider.configured:
+                errors.append(f"{name}: {provider.name} has no API key")
+                continue
+
+            # Cache is per served model, so a fallback never returns another model's cached answer.
+            cache_key = None
+            if self.cache is not None and payload.get("_use_cache", True):
+                params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_use_cache")}
+                cache_key = self.cache.key(name, payload["messages"], params)
+                if (hit := self.cache.get(cache_key)) is not None:
+                    metrics.CACHE.labels("hit").inc()
+                    return RouteResult(
+                        body=hit.body, policy="", requested_model="", served_model=name, provider=provider.name,
+                        attempts=0, cache_hit=True, prompt_tokens=hit.prompt_tokens,
+                        completion_tokens=hit.completion_tokens, shadow_cost_usd=0.0, trace=[f"cache:{name}"],
+                    )
+                if cache_key:
+                    metrics.CACHE.labels("miss").inc()
+
+            breaker = self.breakers[provider.name]
+            quota = self.quotas[provider.name]
+            if not quota.has_room(est_tokens + (payload.get("max_tokens") or 256)):
+                metrics.QUOTA_SKIPS.labels(provider.name).inc()
+                errors.append(f"{name}: {provider.name} near quota")
+                continue
+            if not breaker.allow():
+                errors.append(f"{name}: {provider.name} circuit open")
+                continue
+
+            for attempt in range(self.retries + 1):
+                attempts += 1
+                t0 = time.perf_counter()
+                try:
+                    result = await self.client.chat(provider, model, payload)
+                except ProviderError as e:
+                    metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                    kind = "rate_limited" if e.status == 429 else ("timeout_or_network" if e.status is None else f"http_{e.status}")
+                    metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
+                    errors.append(f"{name} attempt {attempt + 1}: {e}")
+                    if e.status == 429:
+                        # Don't hammer a rate-limited provider; cool it down and move to the next model.
+                        quota.cooldown(e.retry_after or 30)
+                        break
+                    breaker.record_failure()
+                    metrics.BREAKER_OPEN.labels(provider.name).set(1 if breaker.state.value == "open" else 0)
+                    if not e.retryable or breaker.state.value != "closed":
+                        break
+                    await self.sleep(self.backoff * (2**attempt))
+                    continue
+
+                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                breaker.record_success()
+                metrics.BREAKER_OPEN.labels(provider.name).set(0)
+                quota.record((result.prompt_tokens + result.completion_tokens) or est_tokens)
+                if name != model_name:
+                    metrics.FALLBACKS.labels(model_name, name).inc()
+                if self.cache is not None and cache_key:
+                    self.cache.put(cache_key, result)
+                return self._result(model, provider.name, result, attempts, errors)
+
+        raise NoRouteError(f"no model could serve {model_name!r}", errors)
+
+    @staticmethod
+    def _result(model: ModelConfig, provider: str, r: UpstreamResult, attempts: int, trace: list[str]) -> RouteResult:
+        return RouteResult(
+            body=r.body, policy="", requested_model="", served_model=model.name, provider=provider,
+            attempts=attempts, cache_hit=False, prompt_tokens=r.prompt_tokens,
+            completion_tokens=r.completion_tokens,
+            shadow_cost_usd=shadow_cost(model, r.prompt_tokens, r.completion_tokens),
+            trace=[*trace, f"served:{model.name}"],
+        )

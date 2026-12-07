@@ -114,7 +114,16 @@ python evals/run_eval.py --policies fixed rules cascade --limit 50 --sleep 2.5
 python evals/run_eval.py --gateway http://localhost:8001 --mock
 
 python evals/run_eval.py --report-only                 # print the table from cached results
+
+# Is the cascade's threshold right? Replays cached cascade + fixed results at thresholds 0.5-1.0, offline.
+python evals/run_eval.py --sweep
+# Rows cached before this existed carry no confidences; re-send those cascade examples once to record them.
+python evals/run_eval.py --policies cascade --refresh cascade --limit 50 --sleep 2.5
 ```
+
+The cascade never trusts an answer cut off by `max_tokens` (finish_reason `length`): reasoning models such as
+gpt-oss spend part of the cap thinking, and a truncated answer used to count as confident. The report notes
+how many answers each policy had cut off.
 
 The table goes to `evals/results/results.md`.
 
@@ -155,7 +164,7 @@ price of higher tail latency.
 ## Tests
 
 ```bash
-pytest -q        # 42 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 44 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 ruff check .
 ```
 

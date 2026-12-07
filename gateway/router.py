@@ -73,12 +73,17 @@ _HEDGES = re.compile(r"\b(not sure|unsure|i don't know|i do not know|cannot dete
 def answer_confidence(body: dict) -> float:
     """Confidence of an answer, used by the cascade policy.
 
+    0. An answer cut off by max_tokens (finish_reason "length") is not trusted, whatever it says. Reasoning
+       models spend part of max_tokens thinking, so a short cap can leave a half-written answer.
     1. If the answer is JSON with a numeric "confidence" field, use it (the eval prompts ask for this).
     2. Otherwise fall back to a hedge-phrase heuristic.
     """
     try:
-        content = body["choices"][0]["message"]["content"] or ""
+        choice = body["choices"][0]
+        content = choice["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
+        return 0.0
+    if choice.get("finish_reason") == "length":
         return 0.0
     match = re.search(r"\{.*\}", content, re.DOTALL)
     if match:

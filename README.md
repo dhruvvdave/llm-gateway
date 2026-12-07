@@ -81,6 +81,18 @@ GATEWAY_CONFIG=config/providers.yaml OLLAMA_BASE_URL=http://localhost:11434/v1 \
   uvicorn --factory gateway.main:create_app --port 8000
 ```
 
+## Access keys and public deploy
+
+On your laptop the gateway is open. Anywhere else, set `GATEWAY_API_KEYS` (comma-separated, 16+ characters
+each) and clients must send `Authorization: Bearer <key>` (the OpenAI SDK's `api_key` does this). The web UI
+asks for the key once and remembers it. `GATEWAY_RATE_LIMIT_RPM` caps chat requests per key so a leaked key
+can't drain the free tiers behind the gateway. `/health`, `/metrics` and the UI's static files stay open.
+
+[`docker-compose.prod.yml`](docker-compose.prod.yml) is the public setup: Caddy with automatic HTTPS in front,
+the gateway refusing to start without keys, `/metrics` blocked from outside, Grafana and Prometheus on
+localhost only (with a password). [`deploy/ORACLE.md`](deploy/ORACLE.md) walks through putting it on Oracle
+Cloud's free tier step by step, including a 1 GB fallback without the local model or Grafana.
+
 ## Models and limits
 
 Everything lives in [`config/providers.yaml`](config/providers.yaml): providers, free-tier limits, logical
@@ -143,7 +155,7 @@ price of higher tail latency.
 ## Tests
 
 ```bash
-pytest -q        # 32 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 42 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 ruff check .
 ```
 

@@ -1,0 +1,17 @@
+# Public entry point. Caddy gets and renews the HTTPS certificate for $DOMAIN by itself.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Prometheus scrapes the gateway on the private Docker network; nobody outside needs /metrics.
+	@private path /metrics /metrics/*
+	respond @private 404
+
+	reverse_proxy gateway:8000
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+}

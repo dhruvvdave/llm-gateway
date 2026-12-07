@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import sys
@@ -97,6 +98,8 @@ def main() -> None:
     ap.add_argument("--sleep", type=float, default=0.0, help="seconds between requests (stay under RPM caps)")
     ap.add_argument("--mock", action="store_true", help="add a hidden label hint the mock provider understands")
     ap.add_argument("--cache", default="evals/results/cache.jsonl")
+    ap.add_argument("--api-key", default=os.environ.get("GATEWAY_API_KEY"),
+                    help="gateway API key, if it has auth on (default: $GATEWAY_API_KEY)")
     ap.add_argument("--report-only", action="store_true")
     args = ap.parse_args()
 
@@ -106,7 +109,8 @@ def main() -> None:
 
     if not args.report_only:
         examples = [json.loads(line) for line in Path(args.data).read_text().splitlines()]
-        with httpx.Client(timeout=120) as client, cache_path.open("a") as out:
+        auth = {"authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+        with httpx.Client(timeout=120, headers=auth) as client, cache_path.open("a") as out:
             for policy in args.policies:
                 sent = 0
                 for ex in examples:

@@ -5,6 +5,8 @@ Run with: uvicorn --factory gateway.main:create_app
 Point any OpenAI SDK at http://localhost:8000/v1 and use model="auto" (routed by policy) or a logical
 model name from config/providers.yaml.
 
+Auth: when GATEWAY_API_KEYS is set, send "Authorization: Bearer <key>" (see gateway/auth.py).
+
 Headers the gateway understands:
     x-routing-policy: fixed | rules | cascade   (overrides the default for model="auto")
     x-task:           task hint for the rules policy, e.g. "classify"
@@ -26,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
+from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
 from .cache import ResponseCache
 from .config import Settings, load_settings
 from .providers import ProviderClient
@@ -44,8 +47,17 @@ def openai_error(status: int, message: str, type_: str, details: list[str] | Non
     return JSONResponse(status_code=status, content=body)
 
 
-def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    auth: AuthConfig | None = None,
+) -> FastAPI:
     settings = settings or load_settings()
+    auth = auth or AuthConfig.from_env()
+    auth.validate()
+    authenticator = Authenticator(auth)
+    if not auth.enabled:
+        log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -61,6 +73,24 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         app.state.log.close()
 
     app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def require_key(request: Request, call_next):
+        if auth.enabled and request.url.path.startswith(PROTECTED_PREFIXES):
+            kid = authenticator.check_key(
+                key_from_headers(request.headers.get("authorization"), request.headers.get("x-api-key"))
+            )
+            if kid is None:
+                metrics.AUTH_FAILURES.inc()
+                resp = openai_error(401, "missing or invalid API key", "authentication_error")
+                resp.headers["www-authenticate"] = "Bearer"
+                return resp
+            if request.url.path == "/v1/chat/completions" and (wait := authenticator.retry_after(kid)):
+                metrics.CLIENT_RATE_LIMITED.inc()
+                resp = openai_error(429, "rate limit for this API key reached; slow down", "rate_limit_error")
+                resp.headers["retry-after"] = str(int(wait) + 1)
+                return resp
+        return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):

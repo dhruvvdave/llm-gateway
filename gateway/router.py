@@ -210,7 +210,7 @@ class Router:
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
             if not provider.configured:
-                errors.append(f"{name}: {provider.name} has no API key")
+                errors.append(f"{name}: {provider.name} is not configured (no API key or base URL)")
                 continue
 
             # Cache is per served model, so a fallback never returns another model's cached answer.

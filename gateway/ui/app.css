@@ -203,7 +203,19 @@ textarea {
   resize: none;
   outline: none;
 }
-textarea::placeholder { color: var(--tertiary); }
+textarea::placeholder, #key::placeholder { color: var(--tertiary); }
+
+#key {
+  flex: 1;
+  min-height: 32px;
+  padding: 6px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.composer[hidden] { display: none; }
 
 button { font: inherit; color: inherit; cursor: pointer; }
 

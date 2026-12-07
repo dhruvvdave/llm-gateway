@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from gateway.auth import AuthConfig
 from gateway.config import load_settings
 from gateway.main import create_app
 
@@ -49,6 +50,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.local/v1")
     monkeypatch.setenv("GATEWAY_DB", str(tmp_path / "req.db"))
     monkeypatch.delenv("ROUTING_POLICY", raising=False)
+    for var in ("GATEWAY_API_KEYS", "GATEWAY_REQUIRE_AUTH", "GATEWAY_RATE_LIMIT_RPM"):
+        monkeypatch.delenv(var, raising=False)
     fake = FakeUpstreams()
     settings = load_settings(ROOT / "config/providers.yaml")
     settings.reliability["backoff_base_s"] = 0
@@ -303,3 +306,56 @@ def test_validation_errors_are_openai_shaped(env):
     r = client.post("/v1/chat/completions", json={"model": "auto"})
     assert r.status_code == 400
     assert r.json()["error"]["type"] == "invalid_request_error"
+
+
+KEY = "test-key-0123456789abcdef"
+
+
+@pytest.fixture
+def secured(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setenv("GATEWAY_DB", str(tmp_path / "req.db"))
+    settings = load_settings(ROOT / "config/providers.yaml")
+    app = create_app(settings, transport=httpx.MockTransport(FakeUpstreams().handler),
+                     auth=AuthConfig(keys=[KEY], rate_limit_rpm=2, require=True))
+    with TestClient(app) as client:
+        yield client
+
+
+def test_auth_required_on_api_and_admin(secured):
+    client = secured
+    assert ask(client, model="fast").status_code == 401
+    assert ask(client, model="fast", headers={"authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/admin/status").status_code == 401
+    assert client.get("/v1/models").json()["error"]["type"] == "authentication_error"
+    assert ask(client, model="fast", headers={"authorization": f"Bearer {KEY}"}).status_code == 200
+    assert client.get("/v1/models", headers={"x-api-key": KEY}).status_code == 200
+
+
+def test_open_paths_stay_open_with_auth(secured):
+    client = secured
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 200
+    assert client.get("/ui/").status_code == 200
+
+
+def test_per_key_rate_limit(secured):
+    client = secured
+    h = {"authorization": f"Bearer {KEY}"}
+    assert [ask(client, f"q{i}", model="fast", headers=h).status_code for i in range(3)] == [200, 200, 429]
+    r = ask(client, "q", model="fast", headers=h)
+    assert r.json()["error"]["type"] == "rate_limit_error" and int(r.headers["retry-after"]) > 0
+    assert client.get("/v1/models", headers=h).status_code == 200  # only chat calls count
+
+
+def test_require_auth_refuses_to_start_open():
+    with pytest.raises(RuntimeError):
+        AuthConfig(keys=[], require=True).validate()
+    with pytest.raises(RuntimeError):
+        AuthConfig(keys=["short"], require=True).validate()
+
+
+def test_empty_base_url_turns_provider_off(monkeypatch):
+    monkeypatch.setenv("OLLAMA_BASE_URL", "")
+    settings = load_settings(ROOT / "config/providers.yaml")
+    assert settings.providers["ollama"].configured is False

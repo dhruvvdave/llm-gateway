@@ -251,6 +251,12 @@ class Router:
                     if e.status == 429:
                         # Don't hammer a rate-limited provider; cool it down and move to the next model.
                         quota.cooldown(e.retry_after or 30)
+                        breaker.release()
+                        break
+                    if not e.provider_fault:
+                        # The request itself was rejected; another provider may accept it, but this
+                        # one isn't broken, so the breaker doesn't count it and we don't retry it here.
+                        breaker.release()
                         break
                     if e.is_timeout:
                         # A slow provider is likely to be slow again: count it against the breaker and

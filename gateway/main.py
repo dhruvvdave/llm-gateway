@@ -20,6 +20,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -60,6 +61,12 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         app.state.log.close()
 
     app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # OpenAI SDKs expect {"error": {...}}, not FastAPI's {"detail": [...]}.
+        details = [f"{'.'.join(str(x) for x in e['loc'][1:])}: {e['msg']}" for e in exc.errors()]
+        return openai_error(400, "invalid request body", "invalid_request_error", details)
 
     app.mount("/ui", StaticFiles(directory=UI_DIR, html=True), name="ui")
 

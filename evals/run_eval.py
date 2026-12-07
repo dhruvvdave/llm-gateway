@@ -151,7 +151,7 @@ def main() -> None:
 
     table = report(cache, args.policies)
     print("\n" + table)
-    Path("evals/results/results.md").write_text(table + "\n")
+    (cache_path.parent / "results.md").write_text(table + "\n")
 
 
 if __name__ == "__main__":

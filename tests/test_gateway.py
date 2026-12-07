@@ -266,3 +266,40 @@ def test_ui_is_served(env):
     assert client.get("/ui/app.js").status_code == 200
     assert client.get("/ui/app.css").status_code == 200
 
+
+
+def test_client_error_does_not_open_breaker(env):
+    client, fake, _ = env
+    # A provider rejecting one request's parameters says nothing about its health.
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(400, text="unsupported param"))
+    for i in range(8):
+        ask(client, f"q{i}", model="strong")
+    status = client.get("/admin/status").json()
+    assert status["providers"]["gemini"]["breaker"] == "closed"
+    gemini_calls = [c for c in fake.calls if c[0] == "generativelanguage.googleapis.com"]
+    assert len(gemini_calls) == 8  # one attempt each, no retries of a 400
+
+
+def test_rate_limit_during_half_open_probe_does_not_stick_breaker(env):
+    client, fake, app = env
+    breaker = app.state.router.breakers["gemini"]
+    breaker.opened_at = breaker.clock() - 999  # open long enough ago that the next call is a probe
+    fake.set("generativelanguage.googleapis.com",
+             lambda b: httpx.Response(429, text="slow down", headers={"retry-after": "0"}))
+    ask(client, model="strong")
+    assert breaker.allow()  # the probe slot was released, so a later request can probe
+
+
+def test_malformed_upstream_body_falls_back(env):
+    client, fake, _ = env
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(200, text="<html>oops</html>"))
+    r = ask(client, model="strong")
+    assert r.status_code == 200
+    assert r.json()["x_gateway"]["served_model"] == "big-open"
+
+
+def test_validation_errors_are_openai_shaped(env):
+    client, _, _ = env
+    r = client.post("/v1/chat/completions", json={"model": "auto"})
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "invalid_request_error"

@@ -25,6 +25,12 @@ class ProviderError(Exception):
         return self.kind == "timeout"
 
     @property
+    def provider_fault(self) -> bool:
+        """Does this error say the provider is unhealthy? A 400/404/422 is usually the request's fault
+        (an unsupported parameter, say), so it must not open the breaker for every other client."""
+        return self.status is None or self.status in (401, 403) or self.status >= 500
+
+    @property
     def retryable(self) -> bool:
         # Network errors, timeouts, 429 and 5xx are worth another try (possibly elsewhere); 4xx are not.
         return self.status is None or self.status == 429 or self.status >= 500
@@ -69,7 +75,11 @@ class ProviderClient:
                     pass
             raise ProviderError(provider.name, resp.text[:300], status=resp.status_code, retry_after=retry_after)
 
-        data = resp.json()
+        try:
+            data = resp.json()
+            data["choices"][0]["message"]
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise ProviderError(provider.name, f"malformed response: {resp.text[:200]}", kind="bad_response") from e
         usage = data.get("usage") or {}
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)

@@ -46,6 +46,11 @@ class CircuitBreaker:
         self.opened_at = None
         self._probe_in_flight = False
 
+    def release(self) -> None:
+        """The call ended without saying anything about provider health (e.g. a 429 or a client error).
+        Free the half-open probe slot so the next request can probe instead of the breaker sticking."""
+        self._probe_in_flight = False
+
     def record_failure(self) -> None:
         self._probe_in_flight = False
         if self.state is State.HALF_OPEN:

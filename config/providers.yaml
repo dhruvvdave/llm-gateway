@@ -21,7 +21,7 @@ providers:
     limits:                      # free tier, per model in reality; tracked per provider here (conservative)
       rpm: 30
       rpd: 1000
-      tpm: 6000
+      tpm: 8000                  # also 200K tokens/day, not tracked yet
 
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
@@ -56,9 +56,11 @@ models:
 
   fast:
     provider: groq
-    upstream: llama-3.1-8b-instant
+    upstream: openai/gpt-oss-20b
     tier: 1
-    price: {input: 0.05, output: 0.08}
+    price: {input: 0.17, output: 0.36}   # Groq model page, Dec 2026
+    # gpt-oss is a reasoning model; keep reasoning short for classification.
+    params: {reasoning_effort: low}
 
   strong:
     provider: gemini

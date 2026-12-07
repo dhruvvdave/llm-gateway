@@ -139,7 +139,7 @@ def test_cascade_escalates_on_low_confidence(env):
     r = ask(client, "LOBLAWS", headers={"x-routing-policy": "cascade"})
     gw = r.json()["x_gateway"]
     assert gw["served_model"] == "strong"
-    fast_cost = (100 * 0.05 + 20 * 0.08) / 1e6
+    fast_cost = (100 * 0.17 + 20 * 0.36) / 1e6
     strong_cost = (100 * 0.30 + 20 * 2.50) / 1e6
     assert gw["shadow_cost_usd"] == pytest.approx(fast_cost + strong_cost)  # pays for both steps
 

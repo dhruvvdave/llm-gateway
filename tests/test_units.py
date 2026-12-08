@@ -96,3 +96,6 @@ def test_answer_confidence():
     assert answer_confidence(body("groceries")) == 0.9
     assert answer_confidence(body("")) == 0.0
     assert answer_confidence({}) == 0.0
+    truncated = body('{"category": "rent", "confidence": 0.95')
+    truncated["choices"][0]["finish_reason"] = "length"
+    assert answer_confidence(truncated) == 0.0

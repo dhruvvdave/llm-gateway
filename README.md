@@ -81,6 +81,18 @@ GATEWAY_CONFIG=config/providers.yaml OLLAMA_BASE_URL=http://localhost:11434/v1 \
   uvicorn --factory gateway.main:create_app --port 8000
 ```
 
+## Access keys and public deploy
+
+On your laptop the gateway is open. Anywhere else, set `GATEWAY_API_KEYS` (comma-separated, 16+ characters
+each) and clients must send `Authorization: Bearer <key>` (the OpenAI SDK's `api_key` does this). The web UI
+asks for the key once and remembers it. `GATEWAY_RATE_LIMIT_RPM` caps chat requests per key so a leaked key
+can't drain the free tiers behind the gateway. `/health`, `/metrics` and the UI's static files stay open.
+
+[`docker-compose.prod.yml`](docker-compose.prod.yml) is the public setup: Caddy with automatic HTTPS in front,
+the gateway refusing to start without keys, `/metrics` blocked from outside, Grafana and Prometheus on
+localhost only (with a password). [`deploy/ORACLE.md`](deploy/ORACLE.md) walks through putting it on Oracle
+Cloud's free tier step by step, including a 1 GB fallback without the local model or Grafana.
+
 ## Models and limits
 
 Everything lives in [`config/providers.yaml`](config/providers.yaml): providers, free-tier limits, logical
@@ -102,7 +114,16 @@ python evals/run_eval.py --policies fixed rules cascade --limit 50 --sleep 2.5
 python evals/run_eval.py --gateway http://localhost:8001 --mock
 
 python evals/run_eval.py --report-only                 # print the table from cached results
+
+# Is the cascade's threshold right? Replays cached cascade + fixed results at thresholds 0.5-1.0, offline.
+python evals/run_eval.py --sweep
+# Rows cached before this existed carry no confidences; re-send those cascade examples once to record them.
+python evals/run_eval.py --policies cascade --refresh cascade --limit 50 --sleep 2.5
 ```
+
+The cascade never trusts an answer cut off by `max_tokens` (finish_reason `length`): reasoning models such as
+gpt-oss spend part of the cap thinking, and a truncated answer used to count as confident. The report notes
+how many answers each policy had cut off.
 
 The table goes to `evals/results/results.md`.
 
@@ -143,7 +164,7 @@ price of higher tail latency.
 ## Tests
 
 ```bash
-pytest -q        # 32 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 44 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 ruff check .
 ```
 

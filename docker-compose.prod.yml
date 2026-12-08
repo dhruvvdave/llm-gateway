@@ -1,0 +1,99 @@
+# Production stack for a public server (written for Oracle Cloud's free tier; see deploy/ORACLE.md).
+#
+#   docker compose -f docker-compose.prod.yml up -d                                   # gateway + HTTPS only (1 GB box)
+#   docker compose -f docker-compose.prod.yml --profile local-model --profile monitoring up -d   # everything
+#
+# Only Caddy is reachable from the internet (ports 80/443). The gateway, Prometheus and Grafana listen on
+# 127.0.0.1 only; reach them from your laptop over an SSH tunnel. The gateway refuses to start without
+# GATEWAY_API_KEYS, and Caddy blocks /metrics from outside.
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}   # don't let logs fill the free 47 GB disk
+
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    env_file: [{path: .env, required: true}]
+    environment:
+      GATEWAY_CONFIG: config/providers.yaml
+      GATEWAY_DB: /data/requests.db
+      GATEWAY_REQUIRE_AUTH: "true"
+      GATEWAY_RATE_LIMIT_RPM: ${GATEWAY_RATE_LIMIT_RPM:-20}
+      # Set OLLAMA_BASE_URL= (empty) in .env on a box without the local model; the gateway then skips it.
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL-http://ollama:11434/v1}
+      MOCK_BASE_URL: ""
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: [gateway-data:/data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    <<: *logging
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env, e.g. 1-2-3-4.sslip.io}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [gateway]
+    <<: *logging
+
+  ollama:
+    profiles: [local-model]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes: [ollama-models:/root/.ollama]
+    environment: {OLLAMA_KEEP_ALIVE: "24h", OLLAMA_NUM_PARALLEL: "1"}
+    <<: *logging
+
+  ollama-pull:
+    profiles: [local-model]
+    image: ollama/ollama:latest
+    depends_on: [ollama]
+    environment: {OLLAMA_HOST: "ollama:11434"}
+    entrypoint: ["ollama", "pull", "qwen2.5:1.5b"]
+    restart: "no"
+
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./deploy/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    <<: *logging
+
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}   # only reachable over an SSH tunnel; set it in .env anyway
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
+    <<: *logging
+
+volumes:
+  gateway-data:
+  caddy-data:
+  caddy-config:
+  ollama-models:
+  prometheus-data:
+  grafana-data:

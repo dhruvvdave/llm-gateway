@@ -44,7 +44,10 @@ class ProviderConfig:
 
     @property
     def configured(self) -> bool:
-        """A provider that needs a key but has none is skipped by the router."""
+        """A provider with no base URL, or that needs a key but has none, is skipped by the router.
+        Setting e.g. OLLAMA_BASE_URL= (empty) turns the local model off on a box too small to run it."""
+        if not self.base_url:
+            return False
         return self.api_key_env is None or bool(self.api_key)
 
 

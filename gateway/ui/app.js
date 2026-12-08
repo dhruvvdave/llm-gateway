@@ -3,11 +3,46 @@
 const $ = (id) => document.getElementById(id);
 const stage = $("stage"), thread = $("thread"), form = $("composer");
 const input = $("input"), send = $("send"), more = $("more"), menu = $("menu");
+const unlock = $("unlock"), keyInput = $("key");
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 let history = [];
 let pending = null; // AbortController of the request in flight
 let route = localStorage.getItem("route"); // "policy:<name>" or "model:<name>"; null until the menu loads
+let retry = null; // the question to resend once the access key is in
+
+/* Access key: only asked for when the gateway has auth on and answers 401. */
+
+function api(path, opts = {}) {
+  const key = localStorage.getItem("key");
+  const headers = { ...(opts.headers || {}) };
+  if (key) headers.authorization = "Bearer " + key;
+  return fetch(path, { ...opts, headers });
+}
+
+function locked(wrongKey) {
+  localStorage.removeItem("key");
+  form.hidden = true;
+  unlock.hidden = false;
+  keyInput.value = "";
+  keyInput.placeholder = wrongKey ? "That key didn't work" : "Access key";
+  keyInput.focus();
+}
+
+unlock.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const key = keyInput.value.trim();
+  if (!key) return;
+  localStorage.setItem("key", key);
+  const r = await api("/v1/models").catch(() => null);
+  if (r?.status === 401) return locked(true);
+  unlock.hidden = true;
+  form.hidden = false;
+  menu.replaceChildren();
+  await buildMenu();
+  input.focus();
+  if (retry) { const q = retry; retry = null; ask(q); }
+});
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -83,10 +118,12 @@ function pickRoute(value) {
 
 async function buildMenu() {
   try {
-    const [status, models] = await Promise.all([
-      fetch("/admin/status").then((r) => r.json()),
-      fetch("/v1/models").then((r) => r.json()),
-    ]);
+    const [statusR, modelsR] = await Promise.all([api("/admin/status"), api("/v1/models")]);
+    if (statusR.status === 401 || modelsR.status === 401) {
+      locked(false);
+      return;
+    }
+    const [status, models] = await Promise.all([statusR.json(), modelsR.json()]);
     const usable = models.data.filter((m) => m.id !== "auto" && m.available);
     const real = usable.filter((m) => m.owned_by !== "mock"); // mock only shows on the load-test gateway
     const list = real.length ? real : usable;
@@ -105,6 +142,7 @@ async function buildMenu() {
     route = null; // gateway default
   }
   menu.append(item("New chat", isMac ? "⌘K" : "Ctrl K", newChat));
+  if (localStorage.getItem("key")) menu.append(item("Forget access key", "", () => { newChat(); locked(false); }));
   for (const h of menu.querySelectorAll(".heading, hr")) h.setAttribute("role", "presentation");
 }
 
@@ -219,14 +257,22 @@ async function ask(text) {
   stage.classList.add("busy");
   update();
   try {
-    const r = await fetch("/v1/chat/completions", {
+    const r = await api("/v1/chat/completions", {
       method: "POST", headers, signal: ctrl.signal, body: JSON.stringify({ model, messages: history }),
     });
     const body = await r.json().catch(() => ({}));
     if (!reply.isConnected) return; // New chat cleared the thread while this was in flight
     reply.className = "";
+    if (r.status === 401) {
+      history.pop();
+      question.remove();
+      reply.remove();
+      retry = text;
+      return locked(!!localStorage.getItem("key"));
+    }
     if (r.ok) answered(reply, body);
     else if (r.status === 503) failed(reply, question, "No model could answer right now.", body.error?.message, body.error?.details);
+    else if (r.status === 429) failed(reply, question, "Too many requests. Wait a minute and try again.", body.error?.message);
     else failed(reply, question, "The gateway rejected this request.", body.error?.message || `HTTP ${r.status}`);
   } catch (err) {
     if (!reply.isConnected) return;

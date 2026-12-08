@@ -26,6 +26,10 @@ SAMPLES = [
 class GatewayUser(HttpUser):
     wait_time = between(0.1, 0.5)
 
+    def on_start(self):
+        if key := os.environ.get("GATEWAY_API_KEY"):
+            self.client.headers["authorization"] = f"Bearer {key}"
+
     @task
     def classify(self):
         tx = random.choice(SAMPLES)

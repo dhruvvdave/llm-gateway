@@ -214,8 +214,10 @@ function answered(reply, body) {
   history.push({ role: "assistant", content: answer });
   const text = el("div", "text");
   markdown(text, answer);
+  const rows = [["provider", g.provider]];
+  if (g.ttft_ms != null) rows.push(["first token", ms(g.ttft_ms)]);
   reply.replaceChildren(text, info(`${g.served_model} · ${ms(g.latency_ms)} · ${usd(g.shadow_cost_usd)}`, [
-    ["provider", g.provider],
+    ...rows,
     ["policy", g.policy],
     ["tokens", `${body.usage?.prompt_tokens ?? 0} in, ${body.usage?.completion_tokens ?? 0} out`],
     ["attempts", g.attempts],
@@ -242,6 +244,50 @@ function failed(reply, question, text, problem, reasons = []) {
   reply.append(row);
 }
 
+/* Read an SSE reply, showing the text as it arrives. Returns a body shaped like a non-streamed reply. */
+async function readStream(r, reply) {
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "", content = "", usage = null, gateway = null, error = null, drawn = false, frame = 0;
+  const text = el("div", "text");
+  const draw = () => {
+    frame = 0;
+    if (!drawn) { reply.className = ""; reply.replaceChildren(text); drawn = true; }
+    text.replaceChildren();
+    markdown(text, content);
+    thread.scrollTop = thread.scrollHeight;
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {
+      const event = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      for (const line of event.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") continue;
+        let chunk;
+        try { chunk = JSON.parse(data); } catch { continue; }
+        if (chunk.error) error = chunk.error;
+        if (chunk.usage) usage = chunk.usage;
+        if (chunk.x_gateway) gateway = chunk.x_gateway;
+        const piece = chunk.choices?.[0]?.delta?.content;
+        if (piece) {
+          content += piece;
+          if (!frame && reply.isConnected) frame = requestAnimationFrame(draw);
+        }
+      }
+    }
+  }
+  if (frame) cancelAnimationFrame(frame);
+  if (error) return { error };
+  if (!gateway) return { error: { message: "the stream ended before the reply finished" } };
+  return { choices: [{ message: { content } }], usage, x_gateway: gateway };
+}
+
 async function ask(text) {
   history.push({ role: "user", content: text });
   const question = add(el("li", "user", text));
@@ -258,10 +304,15 @@ async function ask(text) {
   update();
   try {
     const r = await api("/v1/chat/completions", {
-      method: "POST", headers, signal: ctrl.signal, body: JSON.stringify({ model, messages: history }),
+      method: "POST", headers, signal: ctrl.signal, body: JSON.stringify({ model, messages: history, stream: true }),
     });
-    const body = await r.json().catch(() => ({}));
+    const streamed = r.ok && (r.headers.get("content-type") || "").startsWith("text/event-stream");
+    const body = streamed ? await readStream(r, reply) : await r.json().catch(() => ({}));
     if (!reply.isConnected) return; // New chat cleared the thread while this was in flight
+    if (body.error) {
+      reply.className = "";
+      return failed(reply, question, "The answer broke off.", body.error.message);
+    }
     reply.className = "";
     if (r.status === 401) {
       history.pop();

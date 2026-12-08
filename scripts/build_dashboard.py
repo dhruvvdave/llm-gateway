@@ -12,6 +12,9 @@ PANELS = [
     ("Latency p50 / p95 / p99", "timeseries", "s",
      [(f"histogram_quantile({q}, sum by (le) (rate(gateway_request_latency_seconds_bucket[1m])))", f"p{int(q*100)}")
       for q in (0.5, 0.95, 0.99)], 12),
+    ("Time to first token p50 / p95 (streamed)", "timeseries", "s",
+     [(f"histogram_quantile({q}, sum by (le) (rate(gateway_ttft_seconds_bucket[1m])))", f"p{int(q*100)}")
+      for q in (0.5, 0.95)], 12),
     ("p95 latency by provider (upstream calls)", "timeseries", "s",
      [("histogram_quantile(0.95, sum by (le, provider) (rate(gateway_upstream_latency_seconds_bucket[1m])))", "{{provider}}")], 12),
     ("Shadow cost (USD / hour, at paid prices)", "timeseries", "currencyUSD",

@@ -23,6 +23,7 @@ class QuotaTracker:
 
     _minute: deque = field(default_factory=deque)  # (ts, tokens)
     _day: deque = field(default_factory=deque)  # ts
+    _extra: deque = field(default_factory=deque)  # (ts, tokens) corrections from streamed requests
     cooldown_until: float = 0.0
 
     def _trim(self, now: float) -> None:
@@ -30,6 +31,11 @@ class QuotaTracker:
             self._minute.popleft()
         while self._day and now - self._day[0] >= DAY:
             self._day.popleft()
+        while self._extra and now - self._extra[0][0] >= MINUTE:
+            self._extra.popleft()
+
+    def _tokens(self) -> int:
+        return sum(t for _, t in self._minute) + sum(t for _, t in self._extra)
 
     def has_room(self, tokens: int) -> bool:
         now = self.clock()
@@ -40,7 +46,7 @@ class QuotaTracker:
             return False
         if self.rpd is not None and len(self._day) >= self.rpd:
             return False
-        if self.tpm is not None and sum(t for _, t in self._minute) + tokens > self.tpm:
+        if self.tpm is not None and self._tokens() + tokens > self.tpm:
             return False
         return True
 
@@ -48,6 +54,11 @@ class QuotaTracker:
         now = self.clock()
         self._minute.append((now, tokens))
         self._day.append(now)
+
+    def add_tokens(self, tokens: int) -> None:
+        """Correct the token count once a streamed request reports its real usage (no extra request)."""
+        if tokens > 0:
+            self._extra.append((self.clock(), tokens))
 
     def cooldown(self, seconds: float) -> None:
         self.cooldown_until = max(self.cooldown_until, self.clock() + seconds)
@@ -60,7 +71,7 @@ class QuotaTracker:
             "rpm_limit": self.rpm,
             "rpd_used": len(self._day),
             "rpd_limit": self.rpd,
-            "tpm_used": sum(t for _, t in self._minute),
+            "tpm_used": self._tokens(),
             "tpm_limit": self.tpm,
             "cooldown_s": max(0.0, round(self.cooldown_until - now, 1)),
         }

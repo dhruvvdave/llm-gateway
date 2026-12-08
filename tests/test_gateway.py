@@ -175,9 +175,80 @@ def test_missing_key_provider_is_skipped(env, monkeypatch):
     assert all(host != "generativelanguage.googleapis.com" for host, _ in fake.calls)
 
 
-def test_streaming_rejected(env):
-    client, _, _ = env
-    assert ask(client, stream=True).status_code == 400
+def sse_body(pieces, usage=None, done=True, extra=None):
+    lines = [f'data: {json.dumps({"id": "u", "object": "chat.completion.chunk", "model": "upstream", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]})}'
+             for p in pieces]
+    if extra:
+        lines.append(f"data: {json.dumps(extra)}")
+    if usage:
+        lines.append(f'data: {json.dumps({"id": "u", "object": "chat.completion.chunk", "choices": [], "usage": usage})}')
+    if done:
+        lines.append("data: [DONE]")
+    return "\n\n".join(lines) + "\n\n"
+
+
+def stream_events(r) -> list:
+    out = []
+    for line in r.text.splitlines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            out.append(json.loads(line[6:]))
+    return out
+
+
+def test_streaming_relays_chunks_with_ttft_and_cost(env):
+    client, fake, app = env
+    sent = []
+    usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+    fake.set("api.groq.com", lambda b: (sent.append(b), httpx.Response(
+        200, text=sse_body(["Hel", "lo"], usage), headers={"content-type": "text/event-stream"}))[1])
+    r = ask(client, model="fast", stream=True)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    assert r.text.rstrip().endswith("data: [DONE]")
+    events = stream_events(r)
+    text = "".join(c["delta"].get("content", "") for e in events for c in e.get("choices", []))
+    assert text == "Hello"
+    assert all(e["model"] == "fast" for e in events)
+    gw = events[-1]["x_gateway"]
+    assert gw["served_model"] == "fast" and gw["ttft_ms"] >= 0
+    assert gw["shadow_cost_usd"] == pytest.approx((100 * 0.17 + 20 * 0.36) / 1e6)
+    assert sent[0]["stream"] is True and sent[0]["stream_options"] == {"include_usage": True}
+    client.get("/health")  # let the background log write run
+    rows = app.state.log.query("SELECT status, ttft_ms, completion_tokens FROM requests")
+    assert rows[0]["status"] == "ok" and rows[0]["ttft_ms"] is not None and rows[0]["completion_tokens"] == 20
+
+
+def test_streaming_falls_back_before_first_byte(env):
+    client, fake, _ = env
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(500, text="boom"))
+    fake.set("api.groq.com", lambda b: httpx.Response(200, text=sse_body(["ok"])))
+    r = ask(client, model="strong", stream=True)
+    gw = stream_events(r)[-1]["x_gateway"]
+    assert gw["served_model"] == "big-open"
+
+
+def test_streaming_without_usage_estimates_tokens(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, text=sse_body(["x" * 400])))
+    gw = stream_events(ask(client, model="fast", stream=True))[-1]["x_gateway"]
+    assert gw["shadow_cost_usd"] > 0
+
+
+def test_streaming_upstream_error_event(env):
+    client, fake, app = env
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["par"], done=False, extra={"error": {"message": "overloaded"}})))
+    events = stream_events(ask(client, model="fast", stream=True))
+    assert events[-1]["error"]["type"] == "upstream_error"
+    assert app.state.router.breakers["groq"].failures == 1
+
+
+def test_streaming_cascade_replays_one_chunk(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=completion('{"category": "dining", "confidence": 0.9}')))
+    r = ask(client, "TIM HORTONS", stream=True, headers={"x-routing-policy": "cascade"})
+    events = stream_events(r)
+    assert events[0]["choices"][0]["delta"]["content"].startswith('{"category"')
+    assert events[-1]["x_gateway"]["policy"] == "cascade"
 
 
 def test_metrics_and_request_log(env):
@@ -359,3 +430,8 @@ def test_empty_base_url_turns_provider_off(monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "")
     settings = load_settings(ROOT / "config/providers.yaml")
     assert settings.providers["ollama"].configured is False
+
+
+def test_streaming_works_behind_auth(secured):
+    r = ask(secured, model="fast", stream=True, headers={"authorization": f"Bearer {KEY}"})
+    assert r.status_code == 200 and r.text.rstrip().endswith("data: [DONE]")

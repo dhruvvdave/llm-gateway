@@ -54,6 +54,8 @@ class RouteResult:
     shadow_cost_usd: float
     latency_ms: float = 0.0
     trace: list[str] = field(default_factory=list)
+    ttft_ms: float | None = None  # time to first token, streamed requests only
+    stream: Any = None  # an open upstream httpx.Response when the request is streamed; the caller reads it
 
 
 def prompt_text(messages: list[dict]) -> str:
@@ -134,14 +136,17 @@ class Router:
     # ---------- public entry ----------
 
     async def route(
-        self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True
+        self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
+        stream: bool = False,
     ) -> RouteResult:
+        """Route a request. With stream=True the result carries an open upstream stream, except for the
+        cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
         messages = payload["messages"]
         est_tokens = estimate_tokens(prompt_text(messages))
         task = task or (payload.get("metadata") or {}).get("task")
-        payload = {**payload, "_use_cache": use_cache}
+        payload = {**payload, "_use_cache": use_cache, "_stream": stream}
 
         if requested != "auto":
             if requested not in self.s.models:
@@ -155,7 +160,7 @@ class Router:
             elif policy == "rules":
                 result = await self.call_with_fallback(self.pick_by_rules(est_tokens, task), payload, est_tokens)
             elif policy == "cascade":
-                result = await self.run_cascade(payload, est_tokens)
+                result = await self.run_cascade({**payload, "_stream": False}, est_tokens)
             else:
                 raise ValueError(f"unknown policy {policy!r}; use one of {POLICIES}")
 
@@ -211,6 +216,7 @@ class Router:
     async def call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
         errors: list[str] = []
         attempts = 0
+        stream = payload.get("_stream", False)
         for name in self.candidates(model_name):
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
@@ -220,8 +226,9 @@ class Router:
 
             # Cache is per served model, so a fallback never returns another model's cached answer.
             cache_key = None
-            if self.cache is not None and payload.get("_use_cache", True):
-                params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_use_cache")}
+            if self.cache is not None and payload.get("_use_cache", True) and not stream:
+                params = {k: v for k, v in payload.items()
+                          if k not in ("messages", "model", "metadata", "stream", "_use_cache", "_stream")}
                 cache_key = self.cache.key(name, payload["messages"], params)
                 if (hit := self.cache.get(cache_key)) is not None:
                     metrics.CACHE.labels("hit").inc()
@@ -247,7 +254,10 @@ class Router:
                 attempts += 1
                 t0 = time.perf_counter()
                 try:
-                    result = await self.client.chat(provider, model, payload)
+                    if stream:
+                        upstream = await self.client.start_stream(provider, model, payload)
+                    else:
+                        result = await self.client.chat(provider, model, payload)
                 except ProviderError as e:
                     metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                     kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
@@ -276,12 +286,20 @@ class Router:
                     await self.sleep(self.backoff * (2**attempt))
                     continue
 
-                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                 breaker.record_success()
                 metrics.BREAKER_OPEN.labels(provider.name).set(0)
-                quota.record((result.prompt_tokens + result.completion_tokens) or est_tokens)
                 if name != model_name:
                     metrics.FALLBACKS.labels(model_name, name).inc()
+                if stream:
+                    # Token counts arrive at the end of the stream; reserve the estimate now.
+                    quota.record(est_tokens)
+                    return RouteResult(
+                        body={}, policy="", requested_model="", served_model=name, provider=provider.name,
+                        attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
+                        shadow_cost_usd=0.0, trace=[*errors, f"served:{name}"], stream=upstream,
+                    )
+                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                quota.record((result.prompt_tokens + result.completion_tokens) or est_tokens)
                 if self.cache is not None and cache_key:
                     self.cache.put(cache_key, result)
                 return self._result(model, provider.name, result, attempts, errors)

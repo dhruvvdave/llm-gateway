@@ -359,3 +359,77 @@ def test_empty_base_url_turns_provider_off(monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "")
     settings = load_settings(ROOT / "config/providers.yaml")
     assert settings.providers["ollama"].configured is False
+
+
+# ---------- reasoning budget ----------
+
+
+def capture(store: list, content: str, finish_reason: str = "stop"):
+    def handler(body):
+        store.append(body)
+        resp = completion(content)
+        resp["choices"][0]["finish_reason"] = finish_reason
+        return httpx.Response(200, json=resp)
+    return handler
+
+
+def test_reasoning_budget_header_raises_only_the_reasoning_models_cap(env):
+    client, fake, _ = env
+    groq, gemini = [], []
+    # The fast answer is cut off, so the cascade escalates to strong (gemini, no reasoning_budget key).
+    fake.set("api.groq.com", capture(groq, "", finish_reason="length"))
+    fake.set("generativelanguage.googleapis.com", capture(gemini, '{"category": "rent", "confidence": 0.95}'))
+    r = ask(client, "RENT", max_tokens=40, headers={"x-routing-policy": "cascade", "x-reasoning-budget": "200"})
+    assert r.status_code == 200
+    assert groq[0]["max_tokens"] == 240
+    assert gemini[0]["max_tokens"] == 40
+    assert "_reasoning_budget" not in groq[0]
+    trace = r.json()["x_gateway"]["trace"]
+    assert "reasoning_budget:fast=+200" in trace
+    assert "truncated:fast" in trace
+
+
+def test_reasoning_budget_defaults_to_config_and_zero_is_off(env):
+    client, fake, app = env
+    groq = []
+    fake.set("api.groq.com", capture(groq, '{"category": "rent", "confidence": 0.95}'))
+    ask(client, "a", model="fast", max_tokens=40)
+    assert groq[-1]["max_tokens"] == 40  # FAST_REASONING_BUDGET unset: off
+    app.state.router.s.models["fast"].reasoning_budget = 100
+    ask(client, "b", model="fast", max_tokens=40)
+    assert groq[-1]["max_tokens"] == 140
+    ask(client, "c", model="fast", max_tokens=40, headers={"x-reasoning-budget": "0"})
+    assert groq[-1]["max_tokens"] == 40  # the header overrides the config
+
+
+def test_reasoning_budget_header_is_validated(env):
+    client, _, _ = env
+    for bad in ("-1", "lots", "100000"):
+        r = ask(client, "x", model="fast", headers={"x-reasoning-budget": bad})
+        assert r.status_code == 400, bad
+
+
+def test_cascade_escalates_long_answers_when_configured(env):
+    client, fake, app = env
+    long_ok = completion('{"category": "rent", "confidence": 0.95}', completion_tokens=90)
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=long_ok))
+    r = ask(client, "RENT", headers={"x-routing-policy": "cascade"})
+    assert r.json()["x_gateway"]["served_model"] == "fast"  # off by default
+    app.state.router.s.routing["cascade"]["escalate_above_tokens"] = 60
+    r = ask(client, "RENT 2", headers={"x-routing-policy": "cascade"})
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "strong"
+    assert "long_answer:fast:90>60" in gw["trace"]
+
+
+def test_mock_config_loads_with_and_without_the_reasoner(monkeypatch):
+    monkeypatch.delenv("MOCK_CASCADE_FIRST", raising=False)
+    monkeypatch.delenv("MOCK_REASONING_BUDGET", raising=False)
+    s = load_settings(ROOT / "config/mock.yaml")
+    assert s.routing["cascade"]["steps"] == ["mock-small", "mock-large"]
+    assert s.models["mock-reasoner"].reasoning_budget == 0
+    monkeypatch.setenv("MOCK_CASCADE_FIRST", "mock-reasoner")
+    monkeypatch.setenv("MOCK_REASONING_BUDGET", "150")
+    s = load_settings(ROOT / "config/mock.yaml")
+    assert s.routing["cascade"]["steps"] == ["mock-reasoner", "mock-large"]
+    assert s.models["mock-reasoner"].reasoning_budget == 150

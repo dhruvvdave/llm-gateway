@@ -10,6 +10,11 @@ Behaviour is set by environment variables and can be changed at runtime with POS
 
 Responses to the eval's classification prompt are JSON with a category and a confidence. mock-small
 is wrong and unsure more often than mock-large, so the cascade policy has something to do.
+
+mock-reasoner acts like a reasoning model (gpt-oss on Groq): it "thinks" for a random number of hidden
+tokens (median 20) that come out of max_tokens before the answer. If the cap runs out first it returns an
+empty answer with finish_reason "length". Like the real model, a finished answer always sounds confident,
+right or wrong. Usage reports the thinking in completion_tokens_details.reasoning_tokens.
 """
 
 from __future__ import annotations
@@ -33,7 +38,8 @@ CONFIG = {
     "error_rate": float(os.environ.get("MOCK_ERROR_RATE", "0")),
     "rate_limit_rps": float(os.environ.get("MOCK_RATE_LIMIT_RPS", "0")),
 }
-QUALITY = {"mock-small": 0.70, "mock-large": 0.93}  # chance of the right answer
+QUALITY = {"mock-small": 0.70, "mock-large": 0.93, "mock-reasoner": 0.90}  # chance of the right answer
+REASONING = {"mock-reasoner": (20, 0.5)}  # median hidden reasoning tokens, log-normal spread
 _recent: deque = deque()
 
 _EXPECTED = re.compile(r"\[\[expected:([a-z_]+)\]\]")  # eval prompts may carry a hidden label for the mock
@@ -88,15 +94,28 @@ async def chat(request: Request):
     else:
         content = f"This is a mock reply from {model}."
 
-    max_tokens = body.get("max_tokens") or 64
-    completion_tokens = min(max_tokens, _tokens(content))
+    max_tokens = body.get("max_tokens") or body.get("max_completion_tokens") or 64
+    finish_reason = "stop"
+    usage_extra = {}
+    if model in REASONING:
+        median, sigma = REASONING[model]
+        reasoning = max(1, round(random.lognormvariate(0, sigma) * median))
+        if match:
+            confidence = round(random.uniform(0.9, 0.99), 2)  # sounds sure either way, like the real one
+            content = json.dumps({"category": category, "confidence": confidence})
+        if reasoning + _tokens(content) > max_tokens:
+            reasoning, content, finish_reason = min(reasoning, max_tokens), "", "length"
+        completion_tokens = min(max_tokens, reasoning + _tokens(content))
+        usage_extra = {"completion_tokens_details": {"reasoning_tokens": reasoning}}
+    else:
+        completion_tokens = min(max_tokens, _tokens(content))
     prompt_tokens = _tokens(prompt)
     return {
         "id": f"mock-{random.getrandbits(48):x}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
         "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                  "total_tokens": prompt_tokens + completion_tokens},
+                  "total_tokens": prompt_tokens + completion_tokens, **usage_extra},
     }

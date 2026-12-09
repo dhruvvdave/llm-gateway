@@ -32,7 +32,7 @@ from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_header
 from .cache import ResponseCache
 from .config import Settings, load_settings
 from .providers import ProviderClient
-from .router import NoRouteError, Router, UnknownModelError
+from .router import MAX_REASONING_BUDGET, NoRouteError, Router, UnknownModelError
 from .schemas import ChatRequest
 
 log = logging.getLogger("gateway")
@@ -145,16 +145,30 @@ def create_app(
         x_task: str | None = Header(default=None),
         x_run_tag: str | None = Header(default=None),
         x_cache: str | None = Header(default=None),
+        x_reasoning_budget: str | None = Header(default=None),
     ):
         if req.stream:
             return openai_error(400, "streaming is not supported yet; send stream=false", "invalid_request_error")
+
+        budget = None
+        if x_reasoning_budget is not None:
+            try:
+                budget = int(x_reasoning_budget)
+            except ValueError:
+                budget = -1
+            if not 0 <= budget <= MAX_REASONING_BUDGET:
+                return openai_error(
+                    400, f"x-reasoning-budget must be a whole number from 0 to {MAX_REASONING_BUDGET}",
+                    "invalid_request_error",
+                )
 
         router: Router = request.app.state.router
         payload = req.model_dump(exclude_none=True)
         policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
 
         try:
-            res = await router.route(payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass")
+            res = await router.route(payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass",
+                                     reasoning_budget=budget)
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")
         except ValueError as e:

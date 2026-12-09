@@ -27,6 +27,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 | Quota-aware routing | Tracks each provider's RPM, RPD and TPM in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
+| Shared state | With `REDIS_URL` set, per-key rate limits, provider quotas, circuit breakers and the cache live in Redis, so several gateway processes or replicas enforce one limit instead of one each. Without it, they stay in memory. If Redis goes away, the gateway keeps serving on in-memory state and reconnects by itself. |
 | Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
 | Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
@@ -37,7 +38,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 
 ```bash
 cp .env.example .env          # add whichever free keys you have; providers without a key are skipped
-docker compose up -d          # gateway :8000, Ollama :11434, Prometheus :9090, Grafana :3000
+docker compose up -d          # gateway :8000, Redis, Ollama :11434, Prometheus :9090, Grafana :3000
 docker compose run --rm ollama-pull   # one-time download of the local model (qwen2.5:1.5b)
 ```
 
@@ -80,6 +81,10 @@ python -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'
 GATEWAY_CONFIG=config/providers.yaml OLLAMA_BASE_URL=http://localhost:11434/v1 \
   uvicorn --factory gateway.main:create_app --port 8000
 ```
+
+That keeps rate limits, quotas and breakers in memory, which is right for one process. To run several
+(`GATEWAY_WORKERS=2 python -m gateway.serve`), point them at a Redis first, e.g. the one `docker compose up -d redis`
+starts: `REDIS_URL=redis://localhost:6379/0`.
 
 ## Access keys and public deploy
 
@@ -199,21 +204,78 @@ Smoke run on a laptop (30 users, 30 s, cascade policy, mock latency median 300 m
 With 30% of upstream calls failing, retries and fallback kept client-visible failures to about 1%, at the
 price of higher tail latency.
 
+## Shared state across processes
+
+One Python process uses one CPU core, so using a second core (or a second machine) means a second gateway
+process. Before this, each process kept its own rate limits, quotas and breakers, so a "60 per minute" limit
+became 60 per process. With `REDIS_URL` set they share one count. Every check is a single Redis round trip
+running a Lua script, so checking and counting happen in one step and concurrent requests can't all take
+the last slot. Quotas now count a request when it is sent rather than when it succeeds, as providers do.
+Details in [`gateway/state.py`](gateway/state.py).
+
+Run it yourself with the mock (two worker processes, a 30/min key limit):
+
+```bash
+LOADTEST_WORKERS=2 LOADTEST_API_KEY=loadtest-key-0123456789 LOADTEST_RATE_LIMIT_RPM=30 \
+  docker compose --profile loadtest up -d --build
+python loadtest/shared_state.py ratelimit --key loadtest-key-0123456789   # expect about 30/min
+LOADTEST_REDIS_URL= LOADTEST_WORKERS=2 LOADTEST_API_KEY=loadtest-key-0123456789 LOADTEST_RATE_LIMIT_RPM=30 \
+  docker compose --profile loadtest up -d   # same, in memory: expect about 60/min
+```
+
+Measured with two worker processes, 60 s per run, mock provider at 50 ms, a new connection per request so
+requests spread over both processes the way a load balancer would (`loadtest/shared_state.py`,
+config `loadtest/shared_state.yaml`):
+
+| Limit | Set to | Before (main) | Redis |
+|---|---|---|---|
+| Per-key rate limit | 60/min | 120/min let through | 60/min |
+| Provider quota | 60/min | 134/min sent to the provider | 60/min |
+| Calls to a provider that always fails (breaker opens after 5, probes every 10 s) | | 23 | 13 |
+
+Before, the quota went over even its per-process share (134, not 120) because concurrent requests all passed
+the check before any was counted. The breaker numbers are counted at the mock. Before this change `/metrics`
+answered from whichever process got the scrape and reported 13 of those 23 failures; with several workers it
+now adds every process up (Prometheus multiprocess mode).
+
+What it costs, one process, 3,000 sequential requests through the rules policy with the per-key limit on and
+a mock that answers instantly (mean of two runs each):
+
+| | p50 | p95 | p99 |
+|---|---|---|---|
+| Before (main) | 3.41 ms | 5.04 ms | 6.60 ms |
+| In memory (`REDIS_URL` unset) | 2.97 ms | 4.56 ms | 5.95 ms |
+| Redis on the same machine | 3.41 ms | 4.97 ms | 6.18 ms |
+
+Redis adds about 0.45 ms per request (three round trips: key limit, breaker, quota). SQLite's WAL mode, turned
+on in the same change so several processes can share the request log, saves about as much, so Redis mode costs
+the same as before. Under Locust (50 users, mock at 50 ms) p50 went from 68 to 70 ms.
+
+What a second process buys, Locust with 400 users against the mock, Redis on: 1 process served 260 req/s at
+p50 1,200 ms; 2 processes served 432 req/s at p50 550 ms, with no failures. That was on a 4-core machine with
+Locust and the mock on it too; on a 1-core server a second process gains nothing.
+
+Redis itself used 6 MB of RAM in these runs. It is capped at 64 MB; cache entries expire and are evicted first.
+Stopping Redis mid-run didn't fail a request: the gateway logged it, used in-memory state, and went back to
+Redis once it was up (`gateway_state_fallbacks_total` counts the switches, `/admin/status` shows `state`).
+
 ## Tests
 
 ```bash
-pytest -q        # 49 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # TESTCOUNT tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
 
 ## Layout
 
 ```
-gateway/         FastAPI app, router (policies, fallback, retries), breaker, quota, cache, pricing, metrics, SQLite log
+gateway/         FastAPI app, router (policies, fallback, retries), breaker, quota, cache, shared state (Redis),
+                 pricing, metrics, SQLite log, serve.py (multi-process start)
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
-loadtest/        Locust scenario, time-to-first-token check
+loadtest/        Locust scenario, time-to-first-token check; shared_state.py checks limits hold across processes
 deploy/          Prometheus config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```
@@ -221,7 +283,8 @@ scripts/         build_dashboard.py regenerates the Grafana JSON
 ## Roadmap
 
 1. Run the eval on real free tiers and replace the mock table with real numbers.
-2. Move quota and cache state to Redis so several gateway replicas share them.
-3. OpenTelemetry traces per request.
-4. Kubernetes (k3s + Helm) deploy.
-5. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.
+2. ~~Streaming (`stream=true`) with time-to-first-token metrics.~~ Done (see above).
+3. ~~Move quota and cache state to Redis so several gateway replicas share them.~~ Done (see above).
+4. OpenTelemetry traces per request.
+5. Kubernetes (k3s + Helm) deploy.
+6. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.

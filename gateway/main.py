@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,16 +29,16 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
-from .cache import ResponseCache
 from .config import Settings, load_settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, usage_tokens
 from .router import NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
+from .state import make_state
 
 log = logging.getLogger("gateway")
 
@@ -55,11 +56,14 @@ def create_app(
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     auth: AuthConfig | None = None,
+    state=None,
 ) -> FastAPI:
+    """state: shared state from gateway/state.py. Default: Redis if REDIS_URL is set, else this process."""
     settings = settings or load_settings()
     auth = auth or AuthConfig.from_env()
     auth.validate()
-    authenticator = Authenticator(auth)
+    state = state or make_state()
+    authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
 
@@ -68,12 +72,17 @@ def create_app(
         from .storage import RequestLog
 
         client = httpx.AsyncClient(transport=transport, limits=httpx.Limits(max_connections=200))
-        cache_cfg = settings.cache
-        cache = ResponseCache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
-        app.state.router = Router(settings, ProviderClient(client), cache)
+        app.state.shared = state
+        app.state.router = Router(settings, ProviderClient(client), state)
         app.state.log = RequestLog(settings.db_path)
+        info = await state.status()
+        if info.get("redis_ok") is False:
+            log.warning("REDIS_URL is set but Redis isn't answering; using in-process state until it does")
+        else:
+            log.info("shared state: %s", info["backend"])
         yield
         await client.aclose()
+        await state.close()
         app.state.log.close()
 
     app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
@@ -89,7 +98,7 @@ def create_app(
                 resp = openai_error(401, "missing or invalid API key", "authentication_error")
                 resp.headers["www-authenticate"] = "Bearer"
                 return resp
-            if request.url.path == "/v1/chat/completions" and (wait := authenticator.retry_after(kid)):
+            if request.url.path == "/v1/chat/completions" and (wait := await authenticator.retry_after(kid)):
                 metrics.CLIENT_RATE_LIMITED.inc()
                 resp = openai_error(429, "rate limit for this API key reached; slow down", "rate_limit_error")
                 resp.headers["retry-after"] = str(int(wait) + 1)
@@ -114,6 +123,10 @@ def create_app(
 
     @app.get("/metrics")
     async def prometheus_metrics():
+        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):  # several workers (gateway/serve.py): add them all up
+            registry = CollectorRegistry()
+            multiprocess.MultiProcessCollector(registry)
+            return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/models")
@@ -131,11 +144,12 @@ def create_app(
         r: Router = request.app.state.router
         return {
             "default_policy": r.default_policy(),
+            "state": await request.app.state.shared.status(),
             "providers": {
                 name: {
                     "configured": p.configured,
-                    "breaker": r.breakers[name].state.value,
-                    "quota": r.quotas[name].snapshot(),
+                    "breaker": (await r.breakers[name].state()).value,
+                    "quota": await r.quotas[name].snapshot(),
                 }
                 for name, p in settings.providers.items()
             },
@@ -236,6 +250,14 @@ def create_app(
         yield sse({**base, "choices": [], "usage": body.get("usage"), "x_gateway": gateway_info(res)})
         yield "data: [DONE]\n\n"
 
+    async def settle_stream(router: Router, res, error: str | None, request: Request, run_tag: str | None, status: str):
+        """After a stream ends: correct the quota reservation made when it opened (worst case: prompt
+        estimate + max_tokens) to what it really used, count a broken stream against the breaker, log it."""
+        await router.quotas[res.provider].add_tokens(res.prompt_tokens + res.completion_tokens - res.quota_reserved)
+        if error:
+            await router.breakers[res.provider].record_failure()
+        await record(request, res, run_tag, status, error)
+
     async def relay_stream(request: Request, res, run_tag: str | None, messages: list[dict]):
         """Pass the upstream SSE stream through, chunk by chunk, measuring time to first token and
         collecting usage for shadow cost. Ends with a chunk carrying the x_gateway block."""
@@ -283,14 +305,10 @@ def create_app(
                 res.prompt_tokens = prompt_estimate
                 res.completion_tokens = estimate_tokens("".join(text))
             res.shadow_cost_usd = shadow_cost(model, res.prompt_tokens, res.completion_tokens)
-            # The quota reserved the prompt estimate when the stream opened; add what it really used.
-            router.quotas[res.provider].add_tokens(res.prompt_tokens + res.completion_tokens - prompt_estimate)
-            if error:
-                router.breakers[res.provider].record_failure()
             status = "ok" if done and not error else ("cancelled" if client_gone else "error")
             # The client may have gone away; don't await anything it could cancel.
             asyncio.get_running_loop().create_task(
-                record(request, res, run_tag, status, error)
+                settle_stream(router, res, error, request, run_tag, status)
             )
         if error:
             yield sse({"error": {"message": error, "type": "upstream_error"}})

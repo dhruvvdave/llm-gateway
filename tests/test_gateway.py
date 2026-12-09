@@ -111,7 +111,7 @@ def test_429_skips_retries_and_cools_down(env):
              lambda b: httpx.Response(429, text="slow down", headers={"retry-after": "60"}))
     r = ask(client, model="strong")
     assert r.json()["x_gateway"]["attempts"] == 2  # one 429, no retries, then fallback
-    assert app.state.router.quotas["gemini"].snapshot()["cooldown_s"] > 0
+    assert app.state.router.quotas["gemini"].core.snapshot()["cooldown_s"] > 0
     # While cooling down, gemini isn't even tried.
     fake.calls.clear()
     ask(client, "different prompt", model="strong")
@@ -239,7 +239,17 @@ def test_streaming_upstream_error_event(env):
         200, text=sse_body(["par"], done=False, extra={"error": {"message": "overloaded"}})))
     events = stream_events(ask(client, model="fast", stream=True))
     assert events[-1]["error"]["type"] == "upstream_error"
-    assert app.state.router.breakers["groq"].failures == 1
+    assert app.state.router.breakers["groq"].core.failures == 1
+
+
+def test_streaming_corrects_quota_reservation(env):
+    # A stream reserves prompt estimate + max_tokens when it opens; once usage arrives the minute's
+    # token count must equal what the stream really used, not the reservation.
+    client, fake, app = env
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["ok"], usage={"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18})))
+    stream_events(ask(client, model="fast", stream=True))
+    assert app.state.router.quotas["groq"].core.snapshot()["tpm_used"] == 18
 
 
 def test_streaming_cascade_replays_one_chunk(env):
@@ -356,7 +366,7 @@ def test_client_error_does_not_open_breaker(env):
 
 def test_rate_limit_during_half_open_probe_does_not_stick_breaker(env):
     client, fake, app = env
-    breaker = app.state.router.breakers["gemini"]
+    breaker = app.state.router.breakers["gemini"].core
     breaker.opened_at = breaker.clock() - 999  # open long enough ago that the next call is a probe
     fake.set("generativelanguage.googleapis.com",
              lambda b: httpx.Response(429, text="slow down", headers={"retry-after": "0"}))

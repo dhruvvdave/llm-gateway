@@ -22,7 +22,12 @@ SHADOW_COST = Counter("gateway_shadow_cost_usd_total", "What requests would have
 CACHE = Counter("gateway_cache_total", "Response cache lookups", ["result"])
 FALLBACKS = Counter("gateway_fallbacks_total", "Requests served by a model other than the first choice", ["from_model", "to_model"])
 ESCALATIONS = Counter("gateway_cascade_escalations_total", "Cascade policy escalations", ["from_model", "to_model"])
-BREAKER_OPEN = Gauge("gateway_breaker_open", "1 if the provider's circuit breaker is open", ["provider"])
+BREAKER_OPEN = Gauge(
+    "gateway_breaker_open", "1 if the provider's circuit breaker is open", ["provider"], multiprocess_mode="livemax"
+)
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")
+STATE_FALLBACKS = Counter(
+    "gateway_state_fallbacks_total", "Redis calls that failed, so in-process state was used instead"
+)

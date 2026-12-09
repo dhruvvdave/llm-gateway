@@ -5,7 +5,8 @@
     GATEWAY_REQUIRE_AUTH    "true" makes the gateway refuse to start without keys, so a public
                             deploy can't come up open by mistake. The production compose file sets it.
     GATEWAY_RATE_LIMIT_RPM  requests per minute per key (0 = no limit). Protects the free-tier quotas
-                            behind the gateway from one leaked or runaway key.
+                            behind the gateway from one leaked or runaway key. The count lives in
+                            gateway/state.py, so with REDIS_URL set it is shared by every replica.
 
 /v1/* and /admin/* need a key. /health, /metrics and the UI's static files don't: the UI asks for the
 key itself, and /metrics is for Prometheus on the private network (the production proxy blocks it).
@@ -16,8 +17,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
-import time
-from collections import deque
 from dataclasses import dataclass, field
 
 PROTECTED_PREFIXES = ("/v1/", "/admin/")
@@ -63,10 +62,12 @@ def key_id(key: str) -> str:
 
 
 class Authenticator:
-    def __init__(self, cfg: AuthConfig, clock=time.monotonic):
+    def __init__(self, cfg: AuthConfig, limiter=None):
+        """limiter: a rate limiter from gateway/state.py; defaults to one kept in this process."""
+        from .state import LocalRateLimiter
+
         self.cfg = cfg
-        self.clock = clock
-        self._hits: dict[str, deque] = {}
+        self.limiter = limiter or LocalRateLimiter(cfg.rate_limit_rpm)
 
     def check_key(self, presented: str | None) -> str | None:
         """The key's id if it's valid, else None. Compares every key in constant time."""
@@ -78,15 +79,6 @@ class Authenticator:
                 ok = key_id(k)
         return ok
 
-    def retry_after(self, kid: str) -> float:
+    async def retry_after(self, kid: str) -> float:
         """0 if this key may make a request now (and counts it), else seconds until it may."""
-        if self.cfg.rate_limit_rpm <= 0:
-            return 0.0
-        now = self.clock()
-        hits = self._hits.setdefault(kid, deque())
-        while hits and now - hits[0] >= 60:
-            hits.popleft()
-        if len(hits) >= self.cfg.rate_limit_rpm:
-            return max(0.1, 60 - (now - hits[0]))
-        hits.append(now)
-        return 0.0
+        return await self.limiter.retry_after(kid)

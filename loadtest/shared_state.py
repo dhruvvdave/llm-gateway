@@ -45,7 +45,15 @@ async def run(args) -> dict:
     providers: Counter = Counter()
     latencies: list[float] = []
     async with httpx.AsyncClient(base_url=args.host, timeout=30, limits=limits) as client:
-        before = (await client.get("/metrics")).text
+        async def get(path: str, **kw) -> httpx.Response:
+            for attempt in range(5):
+                try:
+                    return await client.get(path, **kw)
+                except httpx.TransportError:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+            return await client.get(path, **kw)
+
+        before = (await get("/metrics")).text
         deadline = time.monotonic() + args.duration
 
         async def worker():
@@ -53,7 +61,12 @@ async def run(args) -> dict:
                 body = {"model": MODELS[args.scenario], "max_tokens": 20, "temperature": 0.2,
                         "messages": [{"role": "user", "content": f"hello #{random.random():.8f}"}]}
                 t0 = time.perf_counter()
-                r = await client.post("/v1/chat/completions", json=body, headers=headers)
+                try:
+                    r = await client.post("/v1/chat/completions", json=body, headers=headers)
+                except httpx.TransportError as e:  # count it and go on; a dropped connection isn't a verdict
+                    statuses[type(e).__name__] += 1
+                    await asyncio.sleep(0.1)
+                    continue
                 latencies.append((time.perf_counter() - t0) * 1000)
                 statuses[r.status_code] += 1
                 if r.status_code == 200:
@@ -64,8 +77,8 @@ async def run(args) -> dict:
         started = time.monotonic()
         await asyncio.gather(*[worker() for _ in range(args.concurrency)])
         elapsed = time.monotonic() - started
-        after = (await client.get("/metrics")).text
-        state = (await client.get("/admin/status", headers=headers)).json().get("state")
+        after = (await get("/metrics")).text
+        state = (await get("/admin/status", headers=headers)).json().get("state")
 
     errors = {p: metric_sum(after, "gateway_upstream_errors_total", provider=p)
               - metric_sum(before, "gateway_upstream_errors_total", provider=p) for p in ("limited", "flaky", "spare")}
@@ -85,9 +98,11 @@ def main() -> None:
     p.add_argument("scenario", choices=sorted(MODELS))
     p.add_argument("--host", default="http://localhost:8001")
     p.add_argument("--key", help="gateway access key (needed for the ratelimit scenario)")
-    p.add_argument("--duration", type=float, default=60)
+    p.add_argument("--duration", type=float, default=60, help="seconds; use 60+ so per-minute numbers mean something")
     p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--pause", type=float, default=0.0, help="seconds each client waits between requests")
+    p.add_argument("--pause", type=float, default=0.05,
+                   help="seconds each client waits between requests, so refused requests don't flood the host with "
+                        "short-lived connections")
     args = p.parse_args()
     out = asyncio.run(run(args))
     print(json.dumps(out, indent=2))

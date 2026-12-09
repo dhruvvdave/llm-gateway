@@ -1,0 +1,35 @@
+# Grafana Tempo, single binary, for the gateway's traces. OTLP/HTTP in on :4318; Grafana queries it on :3200.
+# Traces are kept on local disk for a few days: enough to debug recent requests, small enough for a free VM.
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+usage_report:
+  reporting_enabled: false
+
+# Keep traces for 3 days (Tempo's default is 14). Retention is applied by the scheduler and the worker.
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 72h
+backend_worker:
+  compaction:
+    block_retention: 72h

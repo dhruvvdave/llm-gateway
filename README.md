@@ -29,6 +29,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Shared state | With `REDIS_URL` set, per-key rate limits, provider quotas, circuit breakers and the cache live in Redis, so several gateway processes or replicas enforce one limit instead of one each. Without it, they stay in memory. If Redis goes away, the gateway keeps serving on in-memory state and reconnects by itself. |
 | Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
+| Tracing | Optional OpenTelemetry traces: one per request, with spans for the routing decision, each model tried and each upstream attempt, retry and cascade step. Stored in Tempo, opened from Grafana. Off unless an OTLP endpoint is set. |
 | Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
 | Evals | 300 synthetic bank transactions in 12 categories; a script that scores each policy on accuracy, cost and latency, caching results so daily caps are never paid twice. |
@@ -259,6 +260,65 @@ Redis itself used 6 MB of RAM in these runs. It is capped at 64 MB; cache entrie
 Stopping Redis mid-run didn't fail a request: the gateway logged it, used in-memory state, and went back to
 Redis once it was up (`gateway_state_fallbacks_total` counts the switches, `/admin/status` shows `state`).
 
+## Tracing
+
+Every API request can produce an OpenTelemetry trace that shows where its time went and why it was routed
+the way it was. A cascade request whose second step fell back, for example:
+
+```
+POST /v1/chat/completions                 1.9 s   server span (FastAPI's own), status code
+└ route                                   policy=cascade, served_model=strong, attempts=3, shadow_cost_usd
+  └ cascade                               events: cascade.step fast confidence=0.40, cascade.escalate fast→strong
+    ├ model fast                          served by fast, no fallback
+    │ └ chat openai/gpt-oss-20b    0.4 s   gen_ai.* attributes: provider, tokens, finish reason
+    └ model strong                        fallback=true, served by big-open
+      ├ chat gemini-3.5-flash-lite  ✗      http 500, event retry.backoff 0.25 s
+      └ chat openai/gpt-oss-120b   1.1 s
+```
+
+Spans follow the OpenTelemetry GenAI conventions (`gen_ai.provider.name`, `gen_ai.request.model`,
+`gen_ai.usage.input_tokens`, ...). Prompts and answers are never recorded. Health checks, `/metrics` and the
+UI's files are not traced. A client can send a W3C `traceparent` header to join its own trace, and every traced
+response carries `x-trace-id`.
+
+Turn it on:
+
+```bash
+echo 'OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318' >> .env
+docker compose --profile tracing up -d          # adds Grafana Tempo (about 50 MB of RAM)
+```
+
+In Grafana, the **LLM Gateway** dashboard lists failed and slow requests as traces, and the latency panel
+carries exemplars: hover a dot to jump to that request's trace. Explore → Tempo searches everything else
+(TraceQL, e.g. `{span.gateway.fallback = true}`). Traces are kept for 3 days ([`deploy/tempo.yaml`](deploy/tempo.yaml)).
+On a small production box, leave the profile and the variable out: with no endpoint set, the gateway records
+nothing and the cost is a few no-op calls per request. On a busy box, `OTEL_TRACES_SAMPLER=parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG=0.1`
+keeps one trace in ten.
+
+### What tracing costs
+
+Measured in Docker on one machine, cascade policy, Locust with 30 users for 60 s, tracing off and on
+alternating, 3 rounds each (median of the rounds shown):
+
+| Mock upstream latency | Tracing | Requests | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| 300 ms, long tail (realistic) | off | 2,103 | 380 ms | 1,500 ms | 2,100 ms |
+| 300 ms, long tail (realistic) | on | 2,149 | 370 ms | 1,500 ms | 2,100 ms |
+| 20 ms, steady (exposes overhead) | off | 5,260 | 29 ms | 85 ms | 100 ms |
+| 20 ms, steady (exposes overhead) | on | 5,215 | 33 ms | 93 ms | 120 ms |
+
+With real model latencies the difference is lost in the noise. With a near-instant upstream it shows: about
+0.7 ms of extra gateway CPU per request (`python loadtest/trace_overhead.py`, in-process: 2.28 → 3.00 ms mean).
+
+The first version exported spans in the SDK's default batches of 512. Encoding a batch holds Python's GIL, so
+it stalled whichever request was running: the gateway's own p99 went from 4 ms to 20 ms in-process, and the
+20 ms-mock Locust p99 to 140 ms. Batches of 64 every 0.5 s cost the same in total but stall for less: 7 ms
+in-process, 120 ms under Locust.
+
+Tracing also exposed a wasted wait: after the last retry against a failing provider the router still slept a
+full backoff before trying the next model. With the default settings (2 retries, 0.25 s base) a dead provider
+now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
+
 ## Tests
 
 ```bash
@@ -275,8 +335,8 @@ gateway/         FastAPI app, router (policies, fallback, retries), breaker, quo
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
-loadtest/        Locust scenario, time-to-first-token check; shared_state.py checks limits hold across processes
-deploy/          Prometheus config, Grafana provisioning and dashboard
+loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across processes)
+deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```
 
@@ -285,6 +345,6 @@ scripts/         build_dashboard.py regenerates the Grafana JSON
 1. Run the eval on real free tiers and replace the mock table with real numbers.
 2. ~~Streaming (`stream=true`) with time-to-first-token metrics.~~ Done (see above).
 3. ~~Move quota and cache state to Redis so several gateway replicas share them.~~ Done (see above).
-4. OpenTelemetry traces per request.
+4. ~~OpenTelemetry traces per request.~~ Done: see [Tracing](#tracing).
 5. Kubernetes (k3s + Helm) deploy.
 6. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.

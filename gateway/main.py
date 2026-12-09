@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,7 +28,6 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
@@ -39,6 +37,7 @@ from .providers import ProviderClient, usage_tokens
 from .router import NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
 from .state import make_state
+from .tracing import FASTAPI_TELEMETRY, current_trace_id, setup_tracing
 
 log = logging.getLogger("gateway")
 
@@ -66,6 +65,7 @@ def create_app(
     authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
+    tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -84,10 +84,20 @@ def create_app(
         await client.aclose()
         await state.close()
         app.state.log.close()
+        if tracer_provider is not None:
+            tracer_provider.force_flush(timeout_millis=2000)
 
-    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan, telemetry=FASTAPI_TELEMETRY)
 
     @app.middleware("http")
+    async def edge(request: Request, call_next):
+        response = await require_key(request, call_next)
+        # Hand the trace id back, so a slow or failed request can be looked up in Jaeger. Refused requests
+        # get it too. No header when tracing is off.
+        if trace_id := current_trace_id():
+            response.headers["x-trace-id"] = trace_id
+        return response
+
     async def require_key(request: Request, call_next):
         if auth.enabled and request.url.path.startswith(PROTECTED_PREFIXES):
             kid = authenticator.check_key(
@@ -122,12 +132,9 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/metrics")
-    async def prometheus_metrics():
-        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):  # several workers (gateway/serve.py): add them all up
-            registry = CollectorRegistry()
-            multiprocess.MultiProcessCollector(registry)
-            return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    async def prometheus_metrics(request: Request):
+        data, media_type = metrics.exposition(request.headers.get("accept"))
+        return Response(data, media_type=media_type)
 
     @app.get("/v1/models")
     async def list_models():
@@ -171,12 +178,15 @@ def create_app(
             info["ttft_ms"] = round(res.ttft_ms, 1)
         return info
 
-    async def record(request: Request, res, run_tag: str | None, status: str = "ok", error: str | None = None):
+    async def record(request: Request, res, run_tag: str | None, status: str = "ok", error: str | None = None,
+                     exemplar: dict | None = None):
         metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, status).inc()
         if status == "ok":
-            metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000)
+            # The trace id as an exemplar links a latency point on the dashboard to its trace.
+            exemplar = exemplar or metrics.exemplar()
+            metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000, exemplar=exemplar)
             if res.ttft_ms is not None:
-                metrics.TTFT.labels(res.served_model, res.provider).observe(res.ttft_ms / 1000)
+                metrics.TTFT.labels(res.served_model, res.provider).observe(res.ttft_ms / 1000, exemplar=exemplar)
         metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
         metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
         metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
@@ -250,13 +260,14 @@ def create_app(
         yield sse({**base, "choices": [], "usage": body.get("usage"), "x_gateway": gateway_info(res)})
         yield "data: [DONE]\n\n"
 
-    async def settle_stream(router: Router, res, error: str | None, request: Request, run_tag: str | None, status: str):
+    async def settle_stream(router: Router, res, error: str | None, request: Request, run_tag: str | None, status: str,
+                            exemplar: dict | None):
         """After a stream ends: correct the quota reservation made when it opened (worst case: prompt
         estimate + max_tokens) to what it really used, count a broken stream against the breaker, log it."""
         await router.quotas[res.provider].add_tokens(res.prompt_tokens + res.completion_tokens - res.quota_reserved)
         if error:
             await router.breakers[res.provider].record_failure()
-        await record(request, res, run_tag, status, error)
+        await record(request, res, run_tag, status, error, exemplar)
 
     async def relay_stream(request: Request, res, run_tag: str | None, messages: list[dict]):
         """Pass the upstream SSE stream through, chunk by chunk, measuring time to first token and
@@ -308,7 +319,7 @@ def create_app(
             status = "ok" if done and not error else ("cancelled" if client_gone else "error")
             # The client may have gone away; don't await anything it could cancel.
             asyncio.get_running_loop().create_task(
-                settle_stream(router, res, error, request, run_tag, status)
+                settle_stream(router, res, error, request, run_tag, status, metrics.exemplar())
             )
         if error:
             yield sse({"error": {"message": error, "type": "upstream_error"}})

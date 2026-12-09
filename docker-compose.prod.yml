@@ -2,6 +2,8 @@
 #
 #   docker compose -f docker-compose.prod.yml up -d                                   # gateway + HTTPS only (1 GB box)
 #   docker compose -f docker-compose.prod.yml --profile local-model --profile monitoring up -d   # everything
+#   ... --profile tracing   adds Tempo for request traces (~60 MB RAM). Also set OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318
+#                           in .env; without it the gateway sends no spans. Skip it on a 1 GB box.
 #
 # Only Caddy is reachable from the internet (ports 80/443). The gateway, Prometheus and Grafana listen on
 # 127.0.0.1 only; reach them from your laptop over an SSH tunnel. The gateway refuses to start without
@@ -31,6 +33,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       # One worker per CPU core you want the gateway to use (2 on a 2-OCPU A1). Shared through Redis.
       GATEWAY_WORKERS: ${GATEWAY_WORKERS:-1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}   # empty = tracing off
     ports: ["127.0.0.1:8000:8000"]
     volumes: [gateway-data:/data]
     depends_on: [redis]
@@ -88,7 +91,8 @@ services:
     profiles: [monitoring]
     image: prom/prometheus:latest
     restart: unless-stopped
-    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d",
+              "--enable-feature=exemplar-storage"]
     ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./deploy/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
@@ -111,6 +115,15 @@ services:
     depends_on: [prometheus]
     <<: *logging
 
+  tempo:
+    profiles: [tracing]
+    image: grafana/tempo:3.1.1
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    # Not published: the gateway and Grafana reach it inside the compose network. Traces are kept 3 days.
+    volumes: [./deploy/tempo.yaml:/etc/tempo.yaml:ro, tempo-data:/var/tempo]
+    <<: *logging
+
 volumes:
   gateway-data:
   redis-data:
@@ -119,3 +132,4 @@ volumes:
   ollama-models:
   prometheus-data:
   grafana-data:
+  tempo-data:

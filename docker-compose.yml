@@ -1,5 +1,7 @@
 # Default stack:   docker compose up -d        (gateway + Redis + Ollama + Prometheus + Grafana)
 # Load-test stack: docker compose --profile loadtest up -d   (adds the mock provider and a mock-only gateway on :8001)
+# Tracing:         set OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318 in .env, then add --profile tracing
+#                  (Tempo stores the traces; open them in Grafana, or from a latency point on the dashboard)
 #
 # Redis holds the state every gateway process must agree on: per-key rate limits, provider quotas, circuit
 # breakers and the response cache (gateway/state.py). Without REDIS_URL the gateway keeps them in memory.
@@ -15,6 +17,7 @@ services:
       OLLAMA_BASE_URL: http://ollama:11434/v1
       MOCK_BASE_URL: http://mock:9000/v1
       REDIS_URL: redis://redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}   # empty = tracing off
     volumes: [gateway-data:/data]
     depends_on: [ollama, redis]
 
@@ -40,6 +43,8 @@ services:
 
   prometheus:
     image: prom/prometheus:latest
+    # exemplar storage keeps the trace id attached to latency samples, for the dashboard's links to traces
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--enable-feature=exemplar-storage"]
     ports: ["9090:9090"]
     volumes: [./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
 
@@ -75,10 +80,20 @@ services:
       GATEWAY_WORKERS: ${LOADTEST_WORKERS:-1}
       GATEWAY_RATE_LIMIT_RPM: ${LOADTEST_RATE_LIMIT_RPM:-0}
       GATEWAY_API_KEYS: ${LOADTEST_API_KEY:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: llm-gateway-mock
     volumes: [gateway-data:/data]
     depends_on: [mock, redis]
+
+  tempo:
+    profiles: [tracing]
+    image: grafana/tempo:3.1.1
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports: ["3200:3200"]   # query API; the gateway sends spans to tempo:4318 inside the compose network
+    volumes: [./deploy/tempo.yaml:/etc/tempo.yaml:ro, tempo-data:/var/tempo]
 
 volumes:
   gateway-data:
   ollama-models:
   redis-data:
+  tempo-data:

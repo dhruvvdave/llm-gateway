@@ -1,6 +1,20 @@
 """Prometheus metrics. Scraped at /metrics."""
 
-from prometheus_client import Counter, Gauge, Histogram
+import os
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
+from prometheus_client.openmetrics import exposition as openmetrics
+
+from .tracing import current_trace_id
 
 LATENCY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 8, 13, 20, 30, 60)
 
@@ -31,3 +45,22 @@ CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests ref
 STATE_FALLBACKS = Counter(
     "gateway_state_fallbacks_total", "Redis calls that failed, so in-process state was used instead"
 )
+
+
+def exemplar() -> dict[str, str] | None:
+    """The current trace id as a Prometheus exemplar, so Grafana can jump from a latency point to its trace."""
+    tid = current_trace_id()
+    return {"trace_id": tid} if tid else None
+
+
+def exposition(accept: str | None) -> tuple[bytes, str]:
+    """Exemplars only exist in the OpenMetrics format; Prometheus asks for it in its Accept header.
+    With several workers (gateway/serve.py sets PROMETHEUS_MULTIPROC_DIR) every worker's numbers are added
+    up from their files; prometheus_client's multiprocess mode keeps no exemplars, so there are none then."""
+    registry = REGISTRY
+    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    if accept and "application/openmetrics-text" in accept:
+        return openmetrics.generate_latest(registry), openmetrics.CONTENT_TYPE_LATEST
+    return generate_latest(registry), CONTENT_TYPE_LATEST

@@ -105,6 +105,20 @@ def test_fallback_on_server_error(env):
     assert gw["attempts"] == 4  # 3 tries on gemini (1 + 2 retries), then 1 on groq
 
 
+def test_no_backoff_after_the_last_retry(env):
+    client, fake, app = env
+    waits = []
+
+    async def sleep(s):
+        waits.append(s)
+
+    app.state.router.sleep = sleep
+    app.state.router.backoff = 0.25
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(500, text="boom"))
+    assert ask(client, model="strong").json()["x_gateway"]["served_model"] == "big-open"
+    assert waits == [0.25, 0.5]  # between gemini's 3 tries; none before falling back to big-open
+
+
 def test_429_skips_retries_and_cools_down(env):
     client, fake, app = env
     fake.set("generativelanguage.googleapis.com",

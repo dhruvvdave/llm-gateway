@@ -47,14 +47,54 @@ class ProviderClient:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
 
-    async def chat(self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any]) -> UpstreamResult:
+    @staticmethod
+    def _request(provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any], stream: bool):
         headers = {"Content-Type": "application/json"}
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
         # Model defaults (e.g. reasoning_effort) apply only where the client didn't set the field itself.
-        body = {**model.params, **payload, "model": model.upstream, "stream": False}
+        body = {**model.params, **payload, "model": model.upstream, "stream": stream}
         body.pop("metadata", None)  # gateway-only fields; some providers reject unknown keys
         body.pop("_use_cache", None)
+        body.pop("_stream", None)
+        if stream:
+            # Ask for a final usage chunk so streamed requests get real token counts and shadow cost.
+            body["stream_options"] = {**(payload.get("stream_options") or {}), "include_usage": True}
+        else:
+            body.pop("stream_options", None)
+        return headers, body
+
+    @staticmethod
+    def _error(provider: ProviderConfig, resp: httpx.Response, text: str) -> ProviderError:
+        retry_after = None
+        if ra := resp.headers.get("retry-after"):
+            try:
+                retry_after = float(ra)
+            except ValueError:
+                pass
+        return ProviderError(provider.name, text[:300], status=resp.status_code, retry_after=retry_after)
+
+    async def start_stream(self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any]) -> httpx.Response:
+        """Open a streaming call and check its status. The caller reads the SSE lines and must aclose() it."""
+        headers, body = self._request(provider, model, payload, stream=True)
+        req = self.client.build_request(
+            "POST", f"{provider.base_url}/chat/completions", json=body, headers=headers, timeout=provider.timeout_s
+        )
+        try:
+            resp = await self.client.send(req, stream=True)
+        except httpx.TimeoutException as e:
+            raise ProviderError(provider.name, f"timeout after {provider.timeout_s:g}s ({type(e).__name__})",
+                                kind="timeout") from e
+        except httpx.HTTPError as e:
+            raise ProviderError(provider.name, f"network: {type(e).__name__} {e}", kind="network") from e
+        if resp.status_code >= 400:
+            text = (await resp.aread()).decode(errors="replace")
+            await resp.aclose()
+            raise self._error(provider, resp, text)
+        return resp
+
+    async def chat(self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any]) -> UpstreamResult:
+        headers, body = self._request(provider, model, payload, stream=False)
 
         try:
             resp = await self.client.post(
@@ -67,25 +107,25 @@ class ProviderClient:
             raise ProviderError(provider.name, f"network: {type(e).__name__} {e}", kind="network") from e
 
         if resp.status_code >= 400:
-            retry_after = None
-            if ra := resp.headers.get("retry-after"):
-                try:
-                    retry_after = float(ra)
-                except ValueError:
-                    pass
-            raise ProviderError(provider.name, resp.text[:300], status=resp.status_code, retry_after=retry_after)
+            raise self._error(provider, resp, resp.text)
 
         try:
             data = resp.json()
             data["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise ProviderError(provider.name, f"malformed response: {resp.text[:200]}", kind="bad_response") from e
-        usage = data.get("usage") or {}
-        prompt = int(usage.get("prompt_tokens") or 0)
-        completion = int(usage.get("completion_tokens") or 0)
-        total = int(usage.get("total_tokens") or 0)
-        # Thinking models (e.g. Gemini) bill hidden reasoning tokens as output but may leave them out of
-        # completion_tokens; they only show up in total_tokens. Count them so shadow cost is honest.
-        if total > prompt + completion:
-            completion = total - prompt
+        prompt, completion = usage_tokens(data.get("usage"))
         return UpstreamResult(body=data, prompt_tokens=prompt, completion_tokens=completion)
+
+
+def usage_tokens(usage: dict | None) -> tuple[int, int]:
+    """(prompt, completion) tokens from an OpenAI usage block."""
+    usage = usage or {}
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    total = int(usage.get("total_tokens") or 0)
+    # Thinking models (e.g. Gemini) bill hidden reasoning tokens as output but may leave them out of
+    # completion_tokens; they only show up in total_tokens. Count them so shadow cost is honest.
+    if total > prompt + completion:
+        completion = total - prompt
+    return prompt, completion

@@ -10,6 +10,9 @@ REQUESTS = Counter(
 LATENCY = Histogram(
     "gateway_request_latency_seconds", "End-to-end request latency", ["model", "provider"], buckets=LATENCY_BUCKETS
 )
+TTFT = Histogram(
+    "gateway_ttft_seconds", "Time to first token of streamed requests", ["model", "provider"], buckets=LATENCY_BUCKETS
+)
 UPSTREAM_LATENCY = Histogram(
     "gateway_upstream_latency_seconds", "Latency of single upstream calls", ["provider"], buckets=LATENCY_BUCKETS
 )

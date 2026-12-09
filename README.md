@@ -21,13 +21,13 @@ the provider's public paid price, so cost comparisons stay meaningful.
 
 | Area | Details |
 |---|---|
-| API | `POST /v1/chat/completions` and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
+| API | `POST /v1/chat/completions` (with or without `stream=true`) and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
 | Routing policies | **fixed** (always one model), **rules** (by prompt length and task), **cascade** (cheap model first, escalate when its answer reports low confidence). |
 | Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes. |
 | Quota-aware routing | Tracks each provider's RPM, RPD and TPM in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
-| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
+| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
 | Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
 | Evals | 300 synthetic bank transactions in 12 categories; a script that scores each policy on accuracy, cost and latency, caching results so daily caps are never paid twice. |
@@ -127,6 +127,25 @@ how many answers each policy had cut off.
 
 The table goes to `evals/results/results.md`.
 
+### Real providers, first 50 examples
+
+fast = gpt-oss-20b on Groq, strong = gemini-3.5-flash-lite, cascade threshold 0.7, `max_tokens` 40. Shadow cost
+at paid prices; nothing was paid.
+
+| Policy | n | Accuracy | Shadow cost / 1k req | Escalated to strong |
+|---|---|---|---|---|
+| fixed (always strong) | 50 | 100% | $0.0571 | |
+| rules (fast for classify) | 50 | 80% | $0.0355 | |
+| cascade, before | 50 | 86% | $0.0392 | 6% |
+| cascade, distrusting cut-off answers | 50 | 94% | $0.0513 | 28% |
+
+About a fifth of gpt-oss's answers ran out of `max_tokens` while it was still reasoning. The cascade used to
+take those half-answers at face value. Now it escalates them, which recovers 8 points of accuracy for 31% more
+cost. Replaying the cascade at other thresholds (`--sweep`) changes nothing between 0.5 and 0.9: every answer
+that finished reported confidence 0.9 or more, right or wrong, so self-reported confidence doesn't separate
+gpt-oss's mistakes, and the threshold stays at 0.7. The remaining gap to fixed is the truncation itself: the
+cascade pays for a wasted fast call before every escalation.
+
 ### Pipeline check against the mock provider
 
 These numbers come from the **mock** provider (mock-small is right ~70% of the time, mock-large ~93%), so they
@@ -140,6 +159,25 @@ only show the pipeline works. They are not results about real models.
 
 On the mock, the cascade matches the large model's accuracy at 38% of its cost. The real-provider table
 replaces this one once it has been run.
+
+## Streaming
+
+`stream=true` works as with OpenAI: the gateway relays the provider's chunks as they arrive. Fallback and retries
+apply until the first byte; after that, a provider failure ends the stream with an error event. The last chunk
+carries the `x_gateway` block, including `ttft_ms` (time to first token). Token counts come from the provider's
+usage chunk, so shadow cost is the same as unstreamed. The cascade has to read a whole answer before deciding
+whether to escalate, so with `stream=true` it answers in one chunk. The web UI streams.
+
+Time to first token through the gateway against the mock (300 ms median latency, `loadtest/ttft.py`, n=100):
+
+| Mode | First token p50 | First token p95 | Full reply p50 |
+|---|---|---|---|
+| no stream | 292 ms | 577 ms | 292 ms |
+| stream | 82 ms | 177 ms | 311 ms |
+
+The mock sends its first token after a quarter of its latency, so this shows the gateway adds little on top of
+the provider (about 20 ms to the full reply), not how fast any real model is. Run
+`python loadtest/ttft.py --gateway http://localhost:8000 --model fast -n 10` for real numbers.
 
 ## Load testing
 
@@ -164,7 +202,7 @@ price of higher tail latency.
 ## Tests
 
 ```bash
-pytest -q        # 44 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 49 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 ruff check .
 ```
 
@@ -175,7 +213,7 @@ gateway/         FastAPI app, router (policies, fallback, retries), breaker, quo
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
-loadtest/        Locust scenario
+loadtest/        Locust scenario, time-to-first-token check
 deploy/          Prometheus config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```
@@ -183,8 +221,7 @@ scripts/         build_dashboard.py regenerates the Grafana JSON
 ## Roadmap
 
 1. Run the eval on real free tiers and replace the mock table with real numbers.
-2. Streaming (`stream=true`) with time-to-first-token metrics.
-3. Move quota and cache state to Redis so several gateway replicas share them.
-4. OpenTelemetry traces per request.
-5. Kubernetes (k3s + Helm) deploy.
-6. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.
+2. Move quota and cache state to Redis so several gateway replicas share them.
+3. OpenTelemetry traces per request.
+4. Kubernetes (k3s + Helm) deploy.
+5. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.

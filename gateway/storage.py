@@ -15,10 +15,11 @@ CREATE TABLE IF NOT EXISTS requests (
     requested_model TEXT NOT NULL,
     served_model TEXT,
     provider TEXT,
-    status TEXT NOT NULL,          -- ok | error
+    status TEXT NOT NULL,          -- ok | error | cancelled (client stopped reading a stream)
     attempts INTEGER NOT NULL,
     cache_hit INTEGER NOT NULL,
     latency_ms REAL NOT NULL,
+    ttft_ms REAL,                  -- time to first token, streamed requests only
     prompt_tokens INTEGER NOT NULL,
     completion_tokens INTEGER NOT NULL,
     shadow_cost_usd REAL NOT NULL,
@@ -35,6 +36,10 @@ class RequestLog:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.executescript(SCHEMA)
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(requests)")}
+        if "ttft_ms" not in cols:  # databases created before streaming
+            self._conn.execute("ALTER TABLE requests ADD COLUMN ttft_ms REAL")
+            self._conn.commit()
         self._lock = asyncio.Lock()
 
     async def write(self, **row) -> None:

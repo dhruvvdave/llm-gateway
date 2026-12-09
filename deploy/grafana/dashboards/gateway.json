@@ -105,7 +105,7 @@
     },
     {
       "id": 4,
-      "title": "p95 latency by provider (upstream calls)",
+      "title": "Time to first token p50 / p95 (streamed)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -125,15 +125,20 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(gateway_upstream_latency_seconds_bucket[1m])))",
-          "legendFormat": "{{provider}}",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(gateway_ttft_seconds_bucket[1m])))",
+          "legendFormat": "p50",
           "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gateway_ttft_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
         }
       ]
     },
     {
       "id": 5,
-      "title": "Shadow cost (USD / hour, at paid prices)",
+      "title": "p95 latency by provider (upstream calls)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -141,6 +146,34 @@
       },
       "gridPos": {
         "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, provider) (rate(gateway_upstream_latency_seconds_bucket[1m])))",
+          "legendFormat": "{{provider}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Shadow cost (USD / hour, at paid prices)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
         "y": 16,
         "w": 12,
         "h": 8
@@ -160,7 +193,7 @@
       ]
     },
     {
-      "id": 6,
+      "id": 7,
       "title": "Shadow cost per 1k requests",
       "type": "stat",
       "datasource": {
@@ -168,8 +201,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 16,
+        "x": 0,
+        "y": 24,
         "w": 6,
         "h": 8
       },
@@ -188,7 +221,7 @@
       ]
     },
     {
-      "id": 7,
+      "id": 8,
       "title": "Cache hit ratio",
       "type": "stat",
       "datasource": {
@@ -196,8 +229,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 18,
-        "y": 16,
+        "x": 6,
+        "y": 24,
         "w": 6,
         "h": 8
       },
@@ -216,7 +249,7 @@
       ]
     },
     {
-      "id": 8,
+      "id": 9,
       "title": "Upstream errors by kind",
       "type": "timeseries",
       "datasource": {
@@ -224,7 +257,7 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 24,
         "w": 12,
         "h": 8
@@ -244,7 +277,7 @@
       ]
     },
     {
-      "id": 9,
+      "id": 10,
       "title": "Fallbacks and cascade escalations",
       "type": "timeseries",
       "datasource": {
@@ -252,8 +285,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 24,
+        "x": 0,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -277,7 +310,7 @@
       ]
     },
     {
-      "id": 10,
+      "id": 11,
       "title": "Circuit breakers open",
       "type": "stat",
       "datasource": {
@@ -285,7 +318,7 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 32,
         "w": 12,
         "h": 8
@@ -305,7 +338,7 @@
       ]
     },
     {
-      "id": 11,
+      "id": 12,
       "title": "Quota skips (429s avoided)",
       "type": "timeseries",
       "datasource": {
@@ -313,8 +346,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 32,
+        "x": 0,
+        "y": 40,
         "w": 12,
         "h": 8
       },

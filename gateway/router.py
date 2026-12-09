@@ -28,6 +28,7 @@ from .state import LocalState
 from .tracing import event, fail, set_attrs, tracer
 
 POLICIES = ("fixed", "rules", "cascade")
+MAX_REASONING_BUDGET = 4096
 
 
 class NoRouteError(Exception):
@@ -103,6 +104,38 @@ def answer_confidence(body: dict) -> float:
     return 0.3 if _HEDGES.search(content) else 0.9
 
 
+def apply_reasoning_budget(model: ModelConfig, payload: dict) -> tuple[dict, int]:
+    """The payload to send to `model`, and the reasoning budget added to its token cap.
+
+    Reasoning models (gpt-oss, say) spend hidden thinking tokens out of max_tokens before they write the
+    answer, so a cap sized for the answer can run out mid-thought and leave no answer at all. For a model
+    with `reasoning_budget` in the config, the gateway adds that budget to whichever cap the client sent
+    (max_tokens or max_completion_tokens). A cap is only a ceiling: answers that finish early cost the
+    same, so extra room is paid for only by requests that need it. A request can override the budget with
+    the x-reasoning-budget header (kept in payload["_reasoning_budget"]); models without the key ignore it.
+    """
+    out = {k: v for k, v in payload.items() if k != "_reasoning_budget"}
+    if model.reasoning_budget is None:
+        return out, 0
+    override = payload.get("_reasoning_budget")
+    budget = model.reasoning_budget if override is None else int(override)
+    if budget <= 0:
+        return out, 0
+    added = False
+    for key in ("max_tokens", "max_completion_tokens"):
+        if isinstance(out.get(key), int) and not isinstance(out.get(key), bool):
+            out[key] += budget
+            added = True
+    return out, (budget if added else 0)
+
+
+def _finish_reason(body: dict) -> str | None:
+    try:
+        return body["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 class Router:
     def __init__(self, settings: Settings, client: ProviderClient, state=None, sleep=asyncio.sleep):
         """state: where breakers, quotas and the cache live (gateway/state.py). Default: this process."""
@@ -144,14 +177,14 @@ class Router:
 
     async def route(
         self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
-        stream: bool = False,
+        stream: bool = False, reasoning_budget: int | None = None,
     ) -> RouteResult:
         """Route a request. With stream=True the result carries an open upstream stream, except for the
         cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
         with tracer.start_as_current_span("route", record_exception=False) as span:
             set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
             try:
-                res = await self._route(payload, policy, task, use_cache, stream)
+                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -169,7 +202,8 @@ class Router:
             return res
 
     async def _route(
-        self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool
+        self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool,
+        reasoning_budget: int | None = None,
     ) -> RouteResult:
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
@@ -177,6 +211,8 @@ class Router:
         est_tokens = estimate_tokens(prompt_text(messages))
         task = task or (payload.get("metadata") or {}).get("task")
         payload = {**payload, "_use_cache": use_cache, "_stream": stream}
+        if reasoning_budget is not None:
+            payload["_reasoning_budget"] = reasoning_budget
 
         if requested != "auto":
             if requested not in self.s.models:
@@ -214,6 +250,10 @@ class Router:
         cfg = self.s.routing.get("cascade", {})
         steps: list[str] = cfg.get("steps", [])
         threshold = float(cfg.get("min_confidence", 0.7))
+        # A reasoning model that thinks for long is usually on a hard example. With this set, an answer that
+        # took more output tokens than this counts as unsure, whatever confidence it claims. Off when unset.
+        long_answer = cfg.get("escalate_above_tokens")
+        long_answer = int(long_answer) if long_answer not in (None, "") else None
         total_cost, total_attempts, trace = 0.0, 0, []
         last: RouteResult | None = None
         served: set[str] = set()
@@ -231,6 +271,13 @@ class Router:
             last = res
             served.add(res.served_model)
             conf = answer_confidence(res.body)
+            if _finish_reason(res.body) == "length":
+                trace.append(f"truncated:{res.served_model}")
+            elif long_answer and res.completion_tokens > long_answer and i < len(steps) - 1:
+                trace.append(f"long_answer:{res.served_model}:{res.completion_tokens}>{long_answer}")
+                event("cascade.long_answer", model=res.served_model, completion_tokens=res.completion_tokens,
+                      limit=long_answer)
+                conf = 0.0
             trace.append(f"cascade:{res.served_model}:confidence={conf:.2f}")
             event("cascade.step", model=res.served_model, confidence=conf, threshold=threshold)
             remaining = [m for m in steps[i + 1 :] if m not in served]
@@ -270,7 +317,12 @@ class Router:
                 "gateway.served_model": res.served_model, "gateway.provider": res.provider,
                 "gateway.attempts": res.attempts, "gateway.cache_hit": res.cache_hit,
                 "gateway.fallback": res.served_model != model_name,
-                "gateway.skipped_or_failed": [t for t in res.trace if not t.startswith(("served:", "cache:"))][:20],
+                "gateway.skipped_or_failed": [
+                    t for t in res.trace if not t.startswith(("served:", "cache:", "reasoning_budget:"))
+                ][:20],
+                "gateway.reasoning_budget": next(
+                    (int(t.rsplit("+", 1)[1]) for t in res.trace if t.startswith("reasoning_budget:")), None
+                ),
             })
             return res
 
@@ -285,10 +337,12 @@ class Router:
                 errors.append(f"{name}: {provider.name} is not configured (no API key or base URL)")
                 continue
 
+            call_payload, budget = apply_reasoning_budget(model, payload)
+
             # Cache is per served model, so a fallback never returns another model's cached answer.
             cache_key = None
             if self.cache is not None and payload.get("_use_cache", True) and not stream:
-                params = {k: v for k, v in payload.items()
+                params = {k: v for k, v in call_payload.items()
                           if k not in ("messages", "model", "metadata", "stream", "_use_cache", "_stream")}
                 cache_key = self.cache.key(name, payload["messages"], params)
                 if (hit := await self.cache.get(cache_key)) is not None:
@@ -309,7 +363,7 @@ class Router:
 
             # Every attempt counts against the provider's quota when it is sent, with a worst-case token
             # estimate that is corrected once the real usage is known.
-            reserve = est_tokens + (payload.get("max_tokens") or 256)
+            reserve = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
             for attempt in range(self.retries + 1):
                 if not await quota.acquire(reserve):
                     metrics.QUOTA_SKIPS.labels(provider.name).inc()
@@ -320,9 +374,9 @@ class Router:
                 t0 = time.perf_counter()
                 try:
                     if stream:
-                        upstream = await self._attempt(provider, model, payload, attempt, stream=True)
+                        upstream = await self._attempt(provider, model, call_payload, attempt, stream=True)
                     else:
-                        result = await self._attempt(provider, model, payload, attempt)
+                        result = await self._attempt(provider, model, call_payload, attempt)
                 except ProviderError as e:
                     metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                     kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
@@ -355,6 +409,7 @@ class Router:
 
                 await breaker.record_success()
                 metrics.BREAKER_OPEN.labels(provider.name).set(0)
+                notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
                 if name != model_name:
                     metrics.FALLBACKS.labels(model_name, name).inc()
                 if stream:
@@ -362,14 +417,14 @@ class Router:
                     return RouteResult(
                         body={}, policy="", requested_model="", served_model=name, provider=provider.name,
                         attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
-                        shadow_cost_usd=0.0, trace=[*errors, f"served:{name}"], stream=upstream,
+                        shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
                         quota_reserved=reserve,
                     )
                 metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                 await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
                 if self.cache is not None and cache_key:
                     await self.cache.put(cache_key, result)
-                return self._result(model, provider.name, result, attempts, errors)
+                return self._result(model, provider.name, result, attempts, notes)
 
         raise NoRouteError(f"no model could serve {model_name!r}", errors)
 

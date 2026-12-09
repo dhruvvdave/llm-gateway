@@ -99,3 +99,17 @@ def test_answer_confidence():
     truncated = body('{"category": "rent", "confidence": 0.95')
     truncated["choices"][0]["finish_reason"] = "length"
     assert answer_confidence(truncated) == 0.0
+
+
+def test_apply_reasoning_budget():
+    from gateway.config import ModelConfig
+    from gateway.router import apply_reasoning_budget
+
+    reasoner = ModelConfig("r", "p", "u", 1, 0, 0, reasoning_budget=100)
+    plain = ModelConfig("q", "p", "u", 1, 0, 0)
+    assert apply_reasoning_budget(reasoner, {"max_tokens": 40}) == ({"max_tokens": 140}, 100)
+    assert apply_reasoning_budget(reasoner, {"max_completion_tokens": 40}) == ({"max_completion_tokens": 140}, 100)
+    assert apply_reasoning_budget(reasoner, {"messages": []}) == ({"messages": []}, 0)  # no cap, nothing to raise
+    assert apply_reasoning_budget(reasoner, {"max_tokens": 40, "_reasoning_budget": 300})[0] == {"max_tokens": 340}
+    assert apply_reasoning_budget(reasoner, {"max_tokens": 40, "_reasoning_budget": 0}) == ({"max_tokens": 40}, 0)
+    assert apply_reasoning_budget(plain, {"max_tokens": 40, "_reasoning_budget": 300}) == ({"max_tokens": 40}, 0)

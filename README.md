@@ -152,6 +152,46 @@ that finished reported confidence 0.9 or more, right or wrong, so self-reported 
 gpt-oss's mistakes, and the threshold stays at 0.7. The remaining gap to fixed is the truncation itself: the
 cascade pays for a wasted fast call before every escalation.
 
+### Reasoning budget: room for the fast tier to think
+
+gpt-oss (the `fast` tier) is a reasoning model: it thinks in hidden tokens that come out of `max_tokens`
+before it writes the answer. At the eval's `max_tokens` 40, about 22% of its answers ran out mid-thought
+and came back empty, so the cascade escalated them. `reasoning_budget` on a model adds that many tokens to
+the client's cap for that model only, so the client's cap still means "this long an answer". A cap is a
+ceiling, so answers that finish early cost the same; only the ones that need the room use it.
+
+- Config: `models.fast.reasoning_budget` (`FAST_REASONING_BUDGET`, default 0 = off until the real run says otherwise).
+- Per request: the `x-reasoning-budget: N` header overrides it (0-4096), for models that have the key.
+- `cascade.escalate_above_tokens` (`CASCADE_ESCALATE_ABOVE_TOKENS`, off by default): treat an answer that
+  used more than N output tokens as unsure. Long thinking may mark the hard examples, which is the signal
+  the cut-offs used to give for free.
+
+```bash
+# After: same 50 examples with 200 tokens of room, in its own cache file
+python evals/run_eval.py --policies cascade --limit 50 --sleep 2.5 --reasoning-budget 200 \
+  --cache evals/results/cache-rb200.jsonl
+# Before vs after, paired on the examples both files have
+python evals/run_eval.py --compare evals/results/cache.jsonl evals/results/cache-rb200.jsonl --policies cascade
+# Would "escalate long answers" beat both? Offline, strong answers taken from the old fixed rows
+python evals/run_eval.py --sweep-tokens --cache evals/results/cache-rb200.jsonl --fixed-from evals/results/cache.jsonl
+```
+
+Mock check (`mock-reasoner` thinks a median 20 tokens, so ~22% of answers get cut off at 40, like the real
+model; n=300 cascade runs, budget 0 vs 200; `MOCK_CASCADE_FIRST=mock-reasoner` on the mock gateway):
+
+| Metric | Budget 0 | Budget 200 | Change |
+|---|---|---|---|
+| First answer cut off | 22% | 0% | -22 pts |
+| Escalated | 22% | 0% | -22 pts |
+| Shadow cost / 1k req | $0.0342 | $0.0244 | -29% |
+| p95 latency | 1411 ms | 701 ms | -50% |
+| Accuracy | 90.7% | 87.3% | -3.3 pts |
+
+The mock shows the plumbing and the trade-off, not the answer: with room, nothing escalates, so cost and
+tail latency fall, but every answer now rests on the cheap model. In the mock, thinking length has nothing to
+do with being right, so the cut-offs were a random safety net and losing it costs accuracy. On real data the
+cut-offs may have been catching the hard examples; the real run (and `--sweep-tokens`) will tell.
+
 ### Pipeline check against the mock provider
 
 These numbers come from the **mock** provider (mock-small is right ~70% of the time, mock-large ~93%), so they
@@ -322,7 +362,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # TESTCOUNT tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 92 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

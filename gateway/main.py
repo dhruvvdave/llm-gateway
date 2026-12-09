@@ -34,7 +34,7 @@ from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_header
 from .config import Settings, load_settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, usage_tokens
-from .router import NoRouteError, Router, UnknownModelError, prompt_text
+from .router import MAX_REASONING_BUDGET, NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
 from .state import make_state
 from .tracing import FASTAPI_TELEMETRY, current_trace_id, setup_tracing
@@ -205,7 +205,20 @@ def create_app(
         x_task: str | None = Header(default=None),
         x_run_tag: str | None = Header(default=None),
         x_cache: str | None = Header(default=None),
+        x_reasoning_budget: str | None = Header(default=None),
     ):
+        budget = None
+        if x_reasoning_budget is not None:
+            try:
+                budget = int(x_reasoning_budget)
+            except ValueError:
+                budget = -1
+            if not 0 <= budget <= MAX_REASONING_BUDGET:
+                return openai_error(
+                    400, f"x-reasoning-budget must be a whole number from 0 to {MAX_REASONING_BUDGET}",
+                    "invalid_request_error",
+                )
+
         router: Router = request.app.state.router
         payload = req.model_dump(exclude_none=True)
         payload.pop("stream", None)
@@ -213,7 +226,8 @@ def create_app(
 
         try:
             res = await router.route(
-                payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream
+                payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream,
+                reasoning_budget=budget,
             )
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")

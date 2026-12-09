@@ -11,11 +11,30 @@ the provider's public paid price, so cost comparisons stay meaningful.
 ```
             ┌────────────────────────── llm-gateway (FastAPI) ──────────────────────────┐
  client ──► │ policy (fixed / rules / cascade) → fallback chain → quota check → breaker │ ──► Ollama (local)
- (OpenAI    │        → retries w/ backoff → response cache → shadow cost → SQLite log   │ ──► Groq free tier
-  SDK)      └───────────────────────────────┬───────────────────────────────────────────┘ ──► Gemini free tier
-                                            │ /metrics                                     ──► OpenRouter :free
-                                     Prometheus → Grafana                                  ──► mock (load tests)
+ (OpenAI    │  → reasoning budget → retries w/ backoff → cache → stream relay (SSE)     │ ──► Groq free tier
+  SDK)      │  → shadow cost → SQLite log                                               │ ──► Gemini free tier
+            └──────┬──────────────────────────┬─────────────────────────┬───────────────┘ ──► OpenRouter :free
+                   │ limits, quotas,          │ /metrics                │ OTLP traces        ──► mock (load tests)
+                   │ breakers, cache          │                         │ (optional)
+                 Redis                  Prometheus ──► Grafana ◄──── Tempo
 ```
+
+## Results at a glance
+
+Every feature ships with a measured before and after. Details and how to rerun each are in the sections below.
+
+| Feature | Measured | Before | After | Where |
+|---|---|---|---|---|
+| Cascade distrusts cut-off answers | accuracy, real providers, n=50 | 86% | 94% | [Evals](#real-providers-first-50-examples) |
+| Streaming | time to first token p50, mock | 292 ms | 82 ms | [Streaming](#streaming) |
+| Shared state in Redis | 60/min key limit with 2 processes | 120/min let through | 60/min | [Shared state](#shared-state-across-processes) |
+| Shared state in Redis | throughput, 1 → 2 processes | 260 req/s | 432 req/s | [Shared state](#shared-state-across-processes) |
+| Tracing | p50 / p99 at a 20 ms mock, off → on | 29 / 100 ms | 33 / 120 ms | [Tracing](#tracing) |
+| Tracing found a wasted backoff | failover from a dead provider | 1.75 s | 0.75 s | [Tracing](#tracing) |
+| Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
+
+The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
+helps accuracy.
 
 ## What it does
 
@@ -25,10 +44,11 @@ the provider's public paid price, so cost comparisons stay meaningful.
 | Routing policies | **fixed** (always one model), **rules** (by prompt length and task), **cascade** (cheap model first, escalate when its answer reports low confidence). |
 | Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes. |
 | Quota-aware routing | Tracks each provider's RPM, RPD and TPM in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
+| Reasoning budget | Reasoning models (gpt-oss) think out of `max_tokens`. `reasoning_budget` on a model adds room on top of the client's cap for that model only; `x-reasoning-budget: N` overrides it per request. Off by default. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Shared state | With `REDIS_URL` set, per-key rate limits, provider quotas, circuit breakers and the cache live in Redis, so several gateway processes or replicas enforce one limit instead of one each. Without it, they stay in memory. If Redis goes away, the gateway keeps serving on in-memory state and reconnects by itself. |
-| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
+| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. With tracing on, latency and time-to-first-token points link to their traces. |
 | Tracing | Optional OpenTelemetry traces: one per request, with spans for the routing decision, each model tried and each upstream attempt, retry and cascade step. Stored in Tempo, opened from Grafana. Off unless an OTLP endpoint is set. |
 | Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
@@ -40,6 +60,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 ```bash
 cp .env.example .env          # add whichever free keys you have; providers without a key are skipped
 docker compose up -d          # gateway :8000, Redis, Ollama :11434, Prometheus :9090, Grafana :3000
+                              # add --profile tracing for Tempo (see Tracing)
 docker compose run --rm ollama-pull   # one-time download of the local model (qwen2.5:1.5b)
 ```
 
@@ -67,7 +88,8 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 ```
 
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
-`x-run-tag` (label in the request log), `x-cache: bypass`.
+`x-run-tag` (label in the request log), `x-cache: bypass`, `x-reasoning-budget: N` (0-4096, extra thinking room
+for reasoning models). With tracing on, every response carries `x-trace-id`.
 
 Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
 can leave them out of eval results.
@@ -245,6 +267,10 @@ Smoke run on a laptop (30 users, 30 s, cascade policy, mock latency median 300 m
 With 30% of upstream calls failing, retries and fallback kept client-visible failures to about 1%, at the
 price of higher tail latency.
 
+Everything on at once (streaming, Redis with 2 worker processes, tracing to Tempo, reasoning budget available),
+50 users for 60 s, cascade policy, same mock: 3,395 requests, 0 failures, p50 370 ms, p95 1,500 ms, p99 2,200 ms.
+That matches the single-feature runs above, so the features don't cost more together than apart.
+
 ## Shared state across processes
 
 One Python process uses one CPU core, so using a second core (or a second machine) means a second gateway
@@ -335,6 +361,12 @@ On a small production box, leave the profile and the variable out: with no endpo
 nothing and the cost is a few no-op calls per request. On a busy box, `OTEL_TRACES_SAMPLER=parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG=0.1`
 keeps one trace in ten.
 
+Streamed requests are traced too: the upstream span covers connecting up to the first byte, and the server span
+ends with the last chunk. Their token counts arrive at the end of the stream, so they're on the request log and
+metrics rather than the `route` span. With `GATEWAY_WORKERS` above 1, metrics come from Prometheus's
+multiprocess mode, which keeps no exemplars: traces still work, but the dashboard's latency dots won't link to
+them. The default is one worker.
+
 ### What tracing costs
 
 Measured in Docker on one machine, cascade policy, Locust with 30 users for 60 s, tracing off and on
@@ -370,8 +402,9 @@ ruff check .
 ## Layout
 
 ```
-gateway/         FastAPI app, router (policies, fallback, retries), breaker, quota, cache, shared state (Redis),
-                 pricing, metrics, SQLite log, serve.py (multi-process start)
+gateway/         FastAPI app, router (policies, fallback, retries, reasoning budget), breaker, quota, cache,
+                 shared state (Redis), tracing (OpenTelemetry), pricing, metrics, SQLite log,
+                 serve.py (multi-process start)
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
@@ -382,9 +415,11 @@ scripts/         build_dashboard.py regenerates the Grafana JSON
 
 ## Roadmap
 
-1. Run the eval on real free tiers and replace the mock table with real numbers.
-2. ~~Streaming (`stream=true`) with time-to-first-token metrics.~~ Done (see above).
-3. ~~Move quota and cache state to Redis so several gateway replicas share them.~~ Done (see above).
-4. ~~OpenTelemetry traces per request.~~ Done: see [Tracing](#tracing).
-5. Kubernetes (k3s + Helm) deploy.
-6. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.
+Done: streaming with time to first token, shared state in Redis, OpenTelemetry tracing, reasoning budget plumbing.
+
+1. Finish the real-provider eval (300 examples) and replace the mock table.
+2. Run the reasoning budget on real providers (`--reasoning-budget 200`, then `--compare` and `--sweep-tokens`)
+   and set `FAST_REASONING_BUDGET` from the result.
+3. Deploy on Oracle Cloud's free tier ([`deploy/ORACLE.md`](deploy/ORACLE.md)).
+4. Kubernetes (k3s + Helm) deploy.
+5. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.

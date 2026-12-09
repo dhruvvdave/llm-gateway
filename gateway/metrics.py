@@ -1,6 +1,9 @@
 """Prometheus metrics. Scraped at /metrics."""
 
-from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest
+from prometheus_client.openmetrics import exposition as openmetrics
+
+from .tracing import current_trace_id
 
 LATENCY_BUCKETS = (0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 8, 13, 20, 30, 60)
 
@@ -23,3 +26,16 @@ BREAKER_OPEN = Gauge("gateway_breaker_open", "1 if the provider's circuit breake
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")
+
+
+def exemplar() -> dict[str, str] | None:
+    """The current trace id as a Prometheus exemplar, so Grafana can jump from a latency point to its trace."""
+    tid = current_trace_id()
+    return {"trace_id": tid} if tid else None
+
+
+def exposition(accept: str | None) -> tuple[bytes, str]:
+    """Exemplars only exist in the OpenMetrics format; Prometheus asks for it in its Accept header."""
+    if accept and "application/openmetrics-text" in accept:
+        return openmetrics.generate_latest(REGISTRY), openmetrics.CONTENT_TYPE_LATEST
+    return generate_latest(), CONTENT_TYPE_LATEST

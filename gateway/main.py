@@ -25,7 +25,6 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
@@ -34,6 +33,7 @@ from .config import Settings, load_settings
 from .providers import ProviderClient
 from .router import NoRouteError, Router, UnknownModelError
 from .schemas import ChatRequest
+from .tracing import FASTAPI_TELEMETRY, current_trace_id, setup_tracing
 
 log = logging.getLogger("gateway")
 
@@ -58,6 +58,7 @@ def create_app(
     authenticator = Authenticator(auth)
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
+    tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -71,10 +72,20 @@ def create_app(
         yield
         await client.aclose()
         app.state.log.close()
+        if tracer_provider is not None:
+            tracer_provider.force_flush(timeout_millis=2000)
 
-    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan, telemetry=FASTAPI_TELEMETRY)
 
     @app.middleware("http")
+    async def edge(request: Request, call_next):
+        response = await require_key(request, call_next)
+        # Hand the trace id back, so a slow or failed request can be looked up in Jaeger. Refused requests
+        # get it too. No header when tracing is off.
+        if trace_id := current_trace_id():
+            response.headers["x-trace-id"] = trace_id
+        return response
+
     async def require_key(request: Request, call_next):
         if auth.enabled and request.url.path.startswith(PROTECTED_PREFIXES):
             kid = authenticator.check_key(
@@ -109,8 +120,9 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/metrics")
-    async def prometheus_metrics():
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    async def prometheus_metrics(request: Request):
+        data, media_type = metrics.exposition(request.headers.get("accept"))
+        return Response(data, media_type=media_type)
 
     @app.get("/v1/models")
     async def list_models():
@@ -169,7 +181,7 @@ def create_app(
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
         metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, "ok").inc()
-        metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000)
+        metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000, exemplar=metrics.exemplar())
         metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
         metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
         metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)

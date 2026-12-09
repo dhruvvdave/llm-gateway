@@ -4,25 +4,27 @@
 #   bash deploy/oci-retry.sh
 #
 # Runs on your Mac with the OCI CLI set up (see "If Oracle says out of capacity" in deploy/ORACLE.md).
-# It keeps the Mac awake while it runs, tries about once a minute, and stops as soon as the server
-# launches. Press Ctrl+C to stop it yourself.
+# It keeps the Mac awake while it runs (caffeinate), tries every 2-3 minutes (random spacing, so Oracle
+# doesn't rate-limit it), backs off further if Oracle still says "too many requests", and stops as soon as
+# the server launches. Press Ctrl+C to stop it yourself.
 #
-# It only ever asks for an Always Free shape (A1.Flex, at most 2 OCPUs and 12 GB, 50 GB boot disk), and it
-# refuses to run if you already have an A1 server, so it can't take you past the free allowance.
+# It asks for 1 OCPU / 6 GB by default: smaller requests fit into free capacity more often, and you can
+# resize to 2 OCPU / 12 GB later from the console (stop the server, Edit shape). It only ever asks for an
+# Always Free shape (A1.Flex, at most 2 OCPUs and 12 GB, 50 GB boot disk), and it refuses to run if you already have an A1 server, so it can't take you past the free allowance.
 #
 # Settings (all optional; it finds the rest itself):
 #   SSH_KEY=~/.ssh/oracle.pub   the public key to put on the server
 #   SUBNET_ID=ocid1.subnet...   which subnet, if you have more than one
-#   OCPUS=2 MEMORY_GB=12        size (can't go above the free limit)
-#   WAIT_S=60                   seconds between tries
+#   OCPUS=1 MEMORY_GB=6         size (default 1/6; can't go above the free limit of 2/12)
+#   WAIT_S=150                  average seconds between tries (each wait is WAIT_S +/- 30s)
 
 set -u
 
 OCI="${OCI_BIN:-oci}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/oracle.pub}"
-OCPUS="${OCPUS:-2}"
-MEMORY_GB="${MEMORY_GB:-12}"
-WAIT_S="${WAIT_S:-60}"
+OCPUS="${OCPUS:-1}"
+MEMORY_GB="${MEMORY_GB:-6}"
+WAIT_S="${WAIT_S:-150}"
 NAME="${NAME:-llm-gateway}"
 SHAPE="VM.Standard.A1.Flex"
 BOOT_GB=50
@@ -32,13 +34,14 @@ die() { printf '\nStopped: %s\n' "$*" >&2; exit 1; }
 
 # Keep the Mac awake for as long as this runs (re-run ourselves under caffeinate once).
 if [ "$(uname)" = "Darwin" ] && [ -z "${UNDER_CAFFEINATE:-}" ] && command -v caffeinate >/dev/null; then
-  UNDER_CAFFEINATE=1 exec caffeinate -ims "$0" "$@"
+  UNDER_CAFFEINATE=1 exec caffeinate -ims /bin/bash "$0" "$@"
 fi
 
 # ---------- guardrails: never ask for anything outside Always Free ----------
-case "$OCPUS$MEMORY_GB" in *[!0-9]*) die "OCPUS and MEMORY_GB must be whole numbers" ;; esac
+case "$OCPUS$MEMORY_GB$WAIT_S" in *[!0-9]*) die "OCPUS, MEMORY_GB and WAIT_S must be whole numbers" ;; esac
 [ "$OCPUS" -ge 1 ] && [ "$OCPUS" -le 2 ] || die "OCPUS must be 1 or 2 (the Always Free limit is 2)"
 [ "$MEMORY_GB" -ge 1 ] && [ "$MEMORY_GB" -le 12 ] || die "MEMORY_GB must be 1-12 (the Always Free limit is 12)"
+[ "$WAIT_S" -ge 60 ] || die "WAIT_S must be at least 60, or Oracle starts saying too many requests"
 
 command -v "$OCI" >/dev/null || die "the OCI CLI isn't installed. Run: brew install oci-cli"
 [ -f "$SSH_KEY" ] || die "no SSH public key at $SSH_KEY. Make one with: ssh-keygen -t ed25519 -f ~/.ssh/oracle -N \"\""
@@ -53,8 +56,14 @@ say "Checking that the OCI CLI can sign in..."
 "$OCI" iam availability-domain list --compartment-id "$TENANCY" >/dev/null 2>/tmp/oci-retry.err \
   || die "the OCI CLI can't sign in: $(head -c 400 /tmp/oci-retry.err)"
 
-AD=$("$OCI" iam availability-domain list --compartment-id "$TENANCY" --query 'data[0].name' --raw-output)
-[ -n "$AD" ] || die "couldn't find an availability domain"
+# Every availability domain in the region; tries rotate through them (Toronto has just one).
+ADS=$("$OCI" iam availability-domain list --compartment-id "$TENANCY" --query 'data[].name' --raw-output \
+  | grep -o '[A-Za-z0-9]*:[A-Z0-9-]*-AD-[0-9]*')
+AD_COUNT=$(printf '%s\n' "$ADS" | grep -c .)
+[ "$AD_COUNT" -ge 1 ] || die "couldn't find an availability domain"
+
+# Sleep WAIT_S give or take 30 seconds, so tries don't land on a fixed beat.
+pause() { sleep $(( $1 - 30 + RANDOM % 61 )); }
 
 # The id of any A1 server that isn't terminated, or nothing.
 find_a1() {
@@ -93,14 +102,16 @@ IMAGE_ID=$("$OCI" compute image list --compartment-id "$TENANCY" --all \
   --query 'data[?!contains("display-name", `Minimal`)] | [0].id' --raw-output)
 [ -n "$IMAGE_ID" ] && [ "$IMAGE_ID" != "null" ] || die "couldn't find the Ubuntu 24.04 ARM image"
 
-say "Asking for $SHAPE ($OCPUS OCPU, $MEMORY_GB GB, ${BOOT_GB} GB disk) in $AD"
+say "Asking for $SHAPE ($OCPUS OCPU, $MEMORY_GB GB, ${BOOT_GB} GB disk) in: $(printf '%s ' $ADS)"
 say "Subnet $SUBNET_ID"
 say "Image  $IMAGE_ID"
-say "Trying every ~${WAIT_S}s. Leave this window open and the charger in. Ctrl+C stops it."
+say "Trying every ~$((WAIT_S / 60))-$(((WAIT_S + 59) / 60)) min. Leave this window open and the charger in. Ctrl+C stops it."
 
 attempt=0
+backoff=300   # wait after a "too many requests": doubles each time (up to 20 min), halves after other answers
 while :; do
   attempt=$((attempt + 1))
+  AD=$(printf '%s\n' "$ADS" | sed -n "$(( (attempt - 1) % AD_COUNT + 1 ))p")
   # If an earlier try created the server after all (say the wait timed out), don't make a second one.
   if [ $attempt -gt 1 ] && found=$(find_a1) && [ -n "$found" ]; then
     success "$found"
@@ -127,13 +138,15 @@ while :; do
 
   case "$out" in
     *"ut of host capacity"* | *"ut of capacity"* | *OutOfCapacity*)
-      say "Try $attempt: Oracle is out of ARM capacity. Trying again in ${WAIT_S}s." ; sleep "$WAIT_S" ;;
+      backoff=$(( backoff / 2 < 300 ? 300 : backoff / 2 ))
+      say "Try $attempt: Oracle is out of ARM capacity in ${AD##*:}. Trying again in ~$((WAIT_S / 60)) min." ; pause "$WAIT_S" ;;
     *TooManyRequests* | *'"status": 429'*)
-      say "Try $attempt: Oracle says too many requests. Waiting 5 minutes." ; sleep 300 ;;
+      say "Try $attempt: Oracle says too many requests. Waiting $((backoff / 60)) minutes." ; pause "$backoff"
+      backoff=$(( backoff * 2 > 1200 ? 1200 : backoff * 2 )) ;;
     *LimitExceeded* | *QuotaExceeded*)
       die "Oracle says this would go past your limits, so nothing was created: $(printf '%s' "$out" | head -c 400)" ;;
     *InternalError* | *"status\": 5"* | *"timed out"* | *"Connection"*)
-      say "Try $attempt: temporary Oracle or network error. Trying again in ${WAIT_S}s." ; sleep "$WAIT_S" ;;
+      say "Try $attempt: temporary Oracle or network error. Trying again in ~$((WAIT_S / 60)) min." ; pause "$WAIT_S" ;;
     *)
       die "unexpected answer from Oracle, so I stopped instead of guessing:
 $(printf '%s' "$out" | head -c 1200)" ;;

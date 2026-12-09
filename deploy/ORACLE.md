@@ -51,8 +51,11 @@ keep trying (next section). The E2.1.Micro option works in the meantime if you'd
 
 ## 2b. If Oracle says out of capacity: let your Mac keep trying
 
-`deploy/oci-retry.sh` asks Oracle for the server about once a minute until it gets one, then stops and
-prints the IP. It only ever asks for the Always Free size (at most 2 OCPUs, 12 GB, 50 GB disk), and it
+`deploy/oci-retry.sh` asks Oracle for the server every 2-3 minutes (random spacing, and longer waits if
+Oracle says "too many requests") until it gets one, then stops and prints the IP. It asks for 1 OCPU / 6 GB,
+which finds free capacity more often; once you have the server you can resize it to 2 OCPU / 12 GB
+(stop it, then **Edit → Edit shape**), or ask for the full size up front with `OCPUS=2 MEMORY_GB=12`.
+It only ever asks for the Always Free size (at most 2 OCPUs, 12 GB, 50 GB disk), and it
 refuses to run if you already have an ARM server, so it can't create anything you'd pay for.
 
 Do the console part of step 2 once first, even if it fails: that creates the network (VCN and subnet)

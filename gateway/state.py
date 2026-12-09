@@ -144,7 +144,9 @@ class LocalState:
 # ---------------------------------------------------------------- Redis ----------
 # Lua numbers become Redis integers on return, so scripts return fractional values as strings.
 
+# Returns 2 if the breaker has no record at all (healthy, nothing to reset), 1 if allowed, 0 if not.
 _BREAKER_ALLOW = """
+if redis.call('EXISTS', KEYS[1]) == 0 then return 2 end
 local opened = redis.call('HGET', KEYS[1], 'opened_at')
 if not opened then return 1 end
 if tonumber(ARGV[1]) - tonumber(opened) < tonumber(ARGV[2]) then return 0 end
@@ -309,6 +311,9 @@ class RedisBreaker:
         self.reset_after_s = reset_after_s
         self.keys = [st.k("breaker", name), st.k("breaker", name, "probe")]
         self.local = st.local.breaker(name, failure_threshold, reset_after_s)
+        # Whether a success may have something to reset. While the provider is healthy there's no record
+        # in Redis, and record_success skips its round trip.
+        self._dirty = True
 
     async def state(self) -> State:
         async def remote():
@@ -322,13 +327,18 @@ class RedisBreaker:
     async def allow(self) -> bool:
         async def remote():
             args = [repr(self.st.clock()), self.reset_after_s, int(PROBE_LEASE_S * 1000)]
-            return bool(await self.st.breaker_allow(keys=self.keys, args=args))
+            verdict = await self.st.breaker_allow(keys=self.keys, args=args)
+            if verdict != 2:
+                self._dirty = True
+            return bool(verdict)
 
         return await self.st.run(remote, self.local.allow)
 
     async def record_success(self) -> None:
         async def remote():
-            await self.st.redis.delete(*self.keys)
+            if self._dirty:
+                self._dirty = False
+                await self.st.redis.delete(*self.keys)
 
         await self.st.run(remote, self.local.record_success)
 
@@ -339,6 +349,8 @@ class RedisBreaker:
         await self.st.run(remote, self.local.release)
 
     async def record_failure(self) -> State:
+        self._dirty = True
+
         async def remote():
             args = [repr(self.st.clock()), self.reset_after_s, self.threshold]
             return State.OPEN if await self.st.breaker_failure(keys=self.keys, args=args) else State.CLOSED

@@ -6,6 +6,9 @@
 # Only Caddy is reachable from the internet (ports 80/443). The gateway, Prometheus and Grafana listen on
 # 127.0.0.1 only; reach them from your laptop over an SSH tunnel. The gateway refuses to start without
 # GATEWAY_API_KEYS, and Caddy blocks /metrics from outside.
+#
+# Redis (about 10 MB of RAM) holds rate limits, quotas, breakers and the cache, so they survive a gateway
+# restart and are shared when GATEWAY_WORKERS > 1. It isn't published on any port.
 
 x-logging: &logging
   logging:
@@ -25,10 +28,28 @@ services:
       # Set OLLAMA_BASE_URL= (empty) in .env on a box without the local model; the gateway then skips it.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL-http://ollama:11434/v1}
       MOCK_BASE_URL: ""
+      REDIS_URL: redis://redis:6379/0
+      # One worker per CPU core you want the gateway to use (2 on a 2-OCPU A1). Shared through Redis.
+      GATEWAY_WORKERS: ${GATEWAY_WORKERS:-1}
     ports: ["127.0.0.1:8000:8000"]
     volumes: [gateway-data:/data]
+    depends_on: [redis]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    <<: *logging
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    # Cache entries expire, and past 64 MB the least recently used expiring key goes first. A snapshot every
+    # 5 minutes (when anything changed) keeps today's quota counts across a reboot.
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-lru", "--save", "300", "1"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -92,6 +113,7 @@ services:
 
 volumes:
   gateway-data:
+  redis-data:
   caddy-data:
   caddy-config:
   ollama-models:

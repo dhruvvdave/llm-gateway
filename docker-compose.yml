@@ -1,5 +1,8 @@
-# Default stack:   docker compose up -d        (gateway + Ollama + Prometheus + Grafana)
+# Default stack:   docker compose up -d        (gateway + Redis + Ollama + Prometheus + Grafana)
 # Load-test stack: docker compose --profile loadtest up -d   (adds the mock provider and a mock-only gateway on :8001)
+#
+# Redis holds the state every gateway process must agree on: per-key rate limits, provider quotas, circuit
+# breakers and the response cache (gateway/state.py). Without REDIS_URL the gateway keeps them in memory.
 
 services:
   gateway:
@@ -11,8 +14,16 @@ services:
       GATEWAY_DB: /data/requests.db
       OLLAMA_BASE_URL: http://ollama:11434/v1
       MOCK_BASE_URL: http://mock:9000/v1
+      REDIS_URL: redis://redis:6379/0
     volumes: [gateway-data:/data]
-    depends_on: [ollama]
+    depends_on: [ollama, redis]
+
+  redis:
+    image: redis:8-alpine
+    # Small and bounded: cache entries expire, and past 64 MB the least recently used expiring key goes first.
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-lru", "--save", "300", "1"]
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: [redis-data:/data]
 
   ollama:
     image: ollama/ollama:latest
@@ -60,9 +71,14 @@ services:
       GATEWAY_CONFIG: config/mock.yaml
       GATEWAY_DB: /data/requests-mock.db
       MOCK_BASE_URL: http://mock:9000/v1
+      REDIS_URL: ${LOADTEST_REDIS_URL-redis://redis:6379/1}   # LOADTEST_REDIS_URL= (empty) for in-memory state
+      GATEWAY_WORKERS: ${LOADTEST_WORKERS:-1}
+      GATEWAY_RATE_LIMIT_RPM: ${LOADTEST_RATE_LIMIT_RPM:-0}
+      GATEWAY_API_KEYS: ${LOADTEST_API_KEY:-}
     volumes: [gateway-data:/data]
-    depends_on: [mock]
+    depends_on: [mock, redis]
 
 volumes:
   gateway-data:
   ollama-models:
+  redis-data:

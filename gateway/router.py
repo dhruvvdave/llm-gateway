@@ -18,12 +18,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import metrics
-from .breaker import CircuitBreaker
-from .cache import ResponseCache
+from .breaker import State
 from .config import ModelConfig, Settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
-from .quota import QuotaTracker
+from .state import LocalState
 
 POLICIES = ("fixed", "rules", "cascade")
 
@@ -99,18 +98,21 @@ def answer_confidence(body: dict) -> float:
 
 
 class Router:
-    def __init__(self, settings: Settings, client: ProviderClient, cache: ResponseCache | None = None, sleep=asyncio.sleep):
+    def __init__(self, settings: Settings, client: ProviderClient, state=None, sleep=asyncio.sleep):
+        """state: where breakers, quotas and the cache live (gateway/state.py). Default: this process."""
         self.s = settings
         self.client = client
-        self.cache = cache
         self.sleep = sleep
+        state = state or LocalState()
+        cache_cfg = settings.cache
+        self.cache = state.cache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
         b = settings.reliability.get("breaker", {})
         self.breakers = {
-            name: CircuitBreaker(failure_threshold=b.get("failure_threshold", 5), reset_after_s=b.get("reset_after_s", 30))
+            name: state.breaker(name, b.get("failure_threshold", 5), b.get("reset_after_s", 30))
             for name in settings.providers
         }
         self.quotas = {
-            name: QuotaTracker(rpm=p.limits.get("rpm"), rpd=p.limits.get("rpd"), tpm=p.limits.get("tpm"))
+            name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"))
             for name, p in settings.providers.items()
         }
         self.retries = int(settings.reliability.get("retries", 2))
@@ -223,7 +225,7 @@ class Router:
             if self.cache is not None and payload.get("_use_cache", True):
                 params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_use_cache")}
                 cache_key = self.cache.key(name, payload["messages"], params)
-                if (hit := self.cache.get(cache_key)) is not None:
+                if (hit := await self.cache.get(cache_key)) is not None:
                     metrics.CACHE.labels("hit").inc()
                     return RouteResult(
                         body=hit.body, policy="", requested_model="", served_model=name, provider=provider.name,
@@ -235,15 +237,19 @@ class Router:
 
             breaker = self.breakers[provider.name]
             quota = self.quotas[provider.name]
-            if not quota.has_room(est_tokens + (payload.get("max_tokens") or 256)):
-                metrics.QUOTA_SKIPS.labels(provider.name).inc()
-                errors.append(f"{name}: {provider.name} near quota")
-                continue
-            if not breaker.allow():
+            if not await breaker.allow():
                 errors.append(f"{name}: {provider.name} circuit open")
                 continue
 
+            # Every attempt counts against the provider's quota when it is sent, with a worst-case token
+            # estimate that is corrected once the real usage is known.
+            reserve = est_tokens + (payload.get("max_tokens") or 256)
             for attempt in range(self.retries + 1):
+                if not await quota.acquire(reserve):
+                    metrics.QUOTA_SKIPS.labels(provider.name).inc()
+                    errors.append(f"{name}: {provider.name} near quota")
+                    await breaker.release()  # free a half-open probe slot we won't use
+                    break
                 attempts += 1
                 t0 = time.perf_counter()
                 try:
@@ -255,35 +261,35 @@ class Router:
                     errors.append(f"{name} attempt {attempt + 1}: {e}")
                     if e.status == 429:
                         # Don't hammer a rate-limited provider; cool it down and move to the next model.
-                        quota.cooldown(e.retry_after or 30)
-                        breaker.release()
+                        await quota.cooldown(e.retry_after or 30)
+                        await breaker.release()
                         break
                     if not e.provider_fault:
                         # The request itself was rejected; another provider may accept it, but this
                         # one isn't broken, so the breaker doesn't count it and we don't retry it here.
-                        breaker.release()
+                        await breaker.release()
                         break
                     if e.is_timeout:
                         # A slow provider is likely to be slow again: count it against the breaker and
                         # move to the next model instead of making the client wait another full timeout.
-                        breaker.record_failure()
-                        metrics.BREAKER_OPEN.labels(provider.name).set(1 if breaker.state.value == "open" else 0)
+                        state = await breaker.record_failure()
+                        metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
                         break
-                    breaker.record_failure()
-                    metrics.BREAKER_OPEN.labels(provider.name).set(1 if breaker.state.value == "open" else 0)
-                    if not e.retryable or breaker.state.value != "closed":
+                    state = await breaker.record_failure()
+                    metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
+                    if not e.retryable or state is not State.CLOSED:
                         break
                     await self.sleep(self.backoff * (2**attempt))
                     continue
 
                 metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                breaker.record_success()
+                await breaker.record_success()
                 metrics.BREAKER_OPEN.labels(provider.name).set(0)
-                quota.record((result.prompt_tokens + result.completion_tokens) or est_tokens)
+                await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
                 if name != model_name:
                     metrics.FALLBACKS.labels(model_name, name).inc()
                 if self.cache is not None and cache_key:
-                    self.cache.put(cache_key, result)
+                    await self.cache.put(cache_key, result)
                 return self._result(model, provider.name, result, attempts, errors)
 
         raise NoRouteError(f"no model could serve {model_name!r}", errors)

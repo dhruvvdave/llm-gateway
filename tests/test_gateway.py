@@ -111,7 +111,7 @@ def test_429_skips_retries_and_cools_down(env):
              lambda b: httpx.Response(429, text="slow down", headers={"retry-after": "60"}))
     r = ask(client, model="strong")
     assert r.json()["x_gateway"]["attempts"] == 2  # one 429, no retries, then fallback
-    assert app.state.router.quotas["gemini"].snapshot()["cooldown_s"] > 0
+    assert app.state.router.quotas["gemini"].core.snapshot()["cooldown_s"] > 0
     # While cooling down, gemini isn't even tried.
     fake.calls.clear()
     ask(client, "different prompt", model="strong")
@@ -285,7 +285,7 @@ def test_client_error_does_not_open_breaker(env):
 
 def test_rate_limit_during_half_open_probe_does_not_stick_breaker(env):
     client, fake, app = env
-    breaker = app.state.router.breakers["gemini"]
+    breaker = app.state.router.breakers["gemini"].core
     breaker.opened_at = breaker.clock() - 999  # open long enough ago that the next call is a probe
     fake.set("generativelanguage.googleapis.com",
              lambda b: httpx.Response(429, text="slow down", headers={"retry-after": "0"}))

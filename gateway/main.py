@@ -17,6 +17,7 @@ Headers the gateway understands:
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,15 +26,15 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
-from .cache import ResponseCache
 from .config import Settings, load_settings
 from .providers import ProviderClient
 from .router import NoRouteError, Router, UnknownModelError
 from .schemas import ChatRequest
+from .state import make_state
 
 log = logging.getLogger("gateway")
 
@@ -51,11 +52,14 @@ def create_app(
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     auth: AuthConfig | None = None,
+    state=None,
 ) -> FastAPI:
+    """state: shared state from gateway/state.py. Default: Redis if REDIS_URL is set, else this process."""
     settings = settings or load_settings()
     auth = auth or AuthConfig.from_env()
     auth.validate()
-    authenticator = Authenticator(auth)
+    state = state or make_state()
+    authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
 
@@ -64,12 +68,17 @@ def create_app(
         from .storage import RequestLog
 
         client = httpx.AsyncClient(transport=transport, limits=httpx.Limits(max_connections=200))
-        cache_cfg = settings.cache
-        cache = ResponseCache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
-        app.state.router = Router(settings, ProviderClient(client), cache)
+        app.state.shared = state
+        app.state.router = Router(settings, ProviderClient(client), state)
         app.state.log = RequestLog(settings.db_path)
+        info = await state.status()
+        if info.get("redis_ok") is False:
+            log.warning("REDIS_URL is set but Redis isn't answering; using in-process state until it does")
+        else:
+            log.info("shared state: %s", info["backend"])
         yield
         await client.aclose()
+        await state.close()
         app.state.log.close()
 
     app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
@@ -85,7 +94,7 @@ def create_app(
                 resp = openai_error(401, "missing or invalid API key", "authentication_error")
                 resp.headers["www-authenticate"] = "Bearer"
                 return resp
-            if request.url.path == "/v1/chat/completions" and (wait := authenticator.retry_after(kid)):
+            if request.url.path == "/v1/chat/completions" and (wait := await authenticator.retry_after(kid)):
                 metrics.CLIENT_RATE_LIMITED.inc()
                 resp = openai_error(429, "rate limit for this API key reached; slow down", "rate_limit_error")
                 resp.headers["retry-after"] = str(int(wait) + 1)
@@ -110,6 +119,10 @@ def create_app(
 
     @app.get("/metrics")
     async def prometheus_metrics():
+        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):  # several workers (gateway/serve.py): add them all up
+            registry = CollectorRegistry()
+            multiprocess.MultiProcessCollector(registry)
+            return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/models")
@@ -127,11 +140,12 @@ def create_app(
         r: Router = request.app.state.router
         return {
             "default_policy": r.default_policy(),
+            "state": await request.app.state.shared.status(),
             "providers": {
                 name: {
                     "configured": p.configured,
-                    "breaker": r.breakers[name].state.value,
-                    "quota": r.quotas[name].snapshot(),
+                    "breaker": (await r.breakers[name].state()).value,
+                    "quota": await r.quotas[name].snapshot(),
                 }
                 for name, p in settings.providers.items()
             },

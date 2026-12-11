@@ -1,0 +1,46 @@
+# Config for loadtest/shared_state.py: three "providers" that are all the mock, so one run can show
+# whether gateway processes share a provider quota, a circuit breaker and a per-key rate limit.
+#
+#   limited  rpm 60, like a small free tier. Anything over the quota falls back to "spare".
+#   flaky    point it at a mock started with MOCK_ERROR_RATE=1 to watch the breaker.
+#   spare    no limits; the fallback for both.
+
+providers:
+  limited:
+    base_url: ${MOCK_BASE_URL:-http://localhost:9000/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {rpm: 60}
+  flaky:
+    base_url: ${FLAKY_BASE_URL:-http://localhost:9001/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {}
+  spare:
+    base_url: ${MOCK_BASE_URL:-http://localhost:9000/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {}
+
+models:
+  limited-small: {provider: limited, upstream: mock-small, tier: 0, price: {input: 0.05, output: 0.08}}
+  flaky-small: {provider: flaky, upstream: mock-small, tier: 0, price: {input: 0.05, output: 0.08}}
+  spare-small: {provider: spare, upstream: mock-small, tier: 0, price: {input: 0.05, output: 0.08}}
+
+fallbacks:
+  limited-small: [spare-small]
+  flaky-small: [spare-small]
+
+routing:
+  default_policy: fixed
+  fixed: {model: spare-small}
+
+reliability:
+  retries: 2
+  backoff_base_s: 0.05
+  breaker:
+    failure_threshold: 5
+    reset_after_s: 10
+
+cache:
+  enabled: false

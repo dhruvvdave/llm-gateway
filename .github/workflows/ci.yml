@@ -26,9 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose config -q
+      - run: docker compose --profile loadtest --profile tracing config -q
       - run: |
           cp .env.example .env
-          docker compose -f docker-compose.prod.yml --profile local-model --profile monitoring config -q
+          docker compose -f docker-compose.prod.yml --profile local-model --profile monitoring --profile tracing config -q
         env: {DOMAIN: ci.example.com}
       - run: docker build -t llm-gateway .

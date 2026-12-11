@@ -19,10 +19,19 @@ models:
     upstream: mock-large
     tier: 2
     price: {input: 0.30, output: 2.50}
+  # Acts like gpt-oss on Groq: spends hidden reasoning tokens out of max_tokens first, so a small cap
+  # leaves no answer (finish_reason "length"). Priced like the real fast tier.
+  mock-reasoner:
+    provider: mock
+    upstream: mock-reasoner
+    tier: 1
+    price: {input: 0.17, output: 0.36}
+    reasoning_budget: ${MOCK_REASONING_BUDGET:-0}
 
 fallbacks:
   mock-small: [mock-large]
   mock-large: [mock-small]
+  mock-reasoner: [mock-large]
 
 routing:
   default_policy: ${ROUTING_POLICY:-cascade}
@@ -34,7 +43,8 @@ routing:
     - when: {}
       model: mock-large
   cascade:
-    steps: [mock-small, mock-large]
+    # MOCK_CASCADE_FIRST=mock-reasoner tries the reasoning-model mock first instead.
+    steps: ["${MOCK_CASCADE_FIRST:-mock-small}", mock-large]
     min_confidence: 0.7
 
 reliability:

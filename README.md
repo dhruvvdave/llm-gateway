@@ -11,24 +11,45 @@ the provider's public paid price, so cost comparisons stay meaningful.
 ```
             ┌────────────────────────── llm-gateway (FastAPI) ──────────────────────────┐
  client ──► │ policy (fixed / rules / cascade) → fallback chain → quota check → breaker │ ──► Ollama (local)
- (OpenAI    │        → retries w/ backoff → response cache → shadow cost → SQLite log   │ ──► Groq free tier
-  SDK)      └───────────────────────────────┬───────────────────────────────────────────┘ ──► Gemini free tier
-                                            │ /metrics                                     ──► OpenRouter :free
-                                     Prometheus → Grafana                                  ──► mock (load tests)
+ (OpenAI    │  → reasoning budget → retries w/ backoff → cache → stream relay (SSE)     │ ──► Groq free tier
+  SDK)      │  → shadow cost → SQLite log                                               │ ──► Gemini free tier
+            └──────┬──────────────────────────┬─────────────────────────┬───────────────┘ ──► OpenRouter :free
+                   │ limits, quotas,          │ /metrics                │ OTLP traces        ──► mock (load tests)
+                   │ breakers, cache          │                         │ (optional)
+                 Redis                  Prometheus ──► Grafana ◄──── Tempo
 ```
+
+## Results at a glance
+
+Every feature ships with a measured before and after. Details and how to rerun each are in the sections below.
+
+| Feature | Measured | Before | After | Where |
+|---|---|---|---|---|
+| Cascade distrusts cut-off answers | accuracy, real providers, n=50 | 86% | 94% | [Evals](#real-providers-first-50-examples) |
+| Streaming | time to first token p50, mock | 292 ms | 82 ms | [Streaming](#streaming) |
+| Shared state in Redis | 60/min key limit with 2 processes | 120/min let through | 60/min | [Shared state](#shared-state-across-processes) |
+| Shared state in Redis | throughput, 1 → 2 processes | 260 req/s | 432 req/s | [Shared state](#shared-state-across-processes) |
+| Tracing | p50 / p99 at a 20 ms mock, off → on | 29 / 100 ms | 33 / 120 ms | [Tracing](#tracing) |
+| Tracing found a wasted backoff | failover from a dead provider | 1.75 s | 0.75 s | [Tracing](#tracing) |
+| Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
+
+The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
+helps accuracy.
 
 ## What it does
 
 | Area | Details |
 |---|---|
-| API | `POST /v1/chat/completions` and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
+| API | `POST /v1/chat/completions` (with or without `stream=true`) and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
 | Routing policies | **fixed** (always one model), **rules** (by prompt length and task), **cascade** (cheap model first, escalate when its answer reports low confidence). |
 | Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes. |
 | Quota-aware routing | Tracks each provider's RPM, RPD and TPM in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
+| Reasoning budget | Reasoning models (gpt-oss) think out of `max_tokens`. `reasoning_budget` on a model adds room on top of the client's cap for that model only; `x-reasoning-budget: N` overrides it per request. Off by default. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Shared state | With `REDIS_URL` set, per-key rate limits, provider quotas, circuit breakers and the cache live in Redis, so several gateway processes or replicas enforce one limit instead of one each. Without it, they stay in memory. If Redis goes away, the gateway keeps serving on in-memory state and reconnects by itself. |
-| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. |
+| Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. With tracing on, latency and time-to-first-token points link to their traces. |
+| Tracing | Optional OpenTelemetry traces: one per request, with spans for the routing decision, each model tried and each upstream attempt, retry and cascade step. Stored in Tempo, opened from Grafana. Off unless an OTLP endpoint is set. |
 | Web UI | A dark chat page at http://localhost:8000. The ⋯ menu picks Auto, Auto with a policy, or one model. Each reply shows the served model, latency and shadow cost, with provider, tokens and routing trace one click away. Plain HTML/CSS/JS served by the gateway, no build step. |
 | Request log | One SQLite row per request (policy, model, provider, attempts, tokens, cost, latency, run tag). |
 | Evals | 300 synthetic bank transactions in 12 categories; a script that scores each policy on accuracy, cost and latency, caching results so daily caps are never paid twice. |
@@ -39,6 +60,7 @@ the provider's public paid price, so cost comparisons stay meaningful.
 ```bash
 cp .env.example .env          # add whichever free keys you have; providers without a key are skipped
 docker compose up -d          # gateway :8000, Redis, Ollama :11434, Prometheus :9090, Grafana :3000
+                              # add --profile tracing for Tempo (see Tracing)
 docker compose run --rm ollama-pull   # one-time download of the local model (qwen2.5:1.5b)
 ```
 
@@ -66,7 +88,8 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 ```
 
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
-`x-run-tag` (label in the request log), `x-cache: bypass`.
+`x-run-tag` (label in the request log), `x-cache: bypass`, `x-reasoning-budget: N` (0-4096, extra thinking room
+for reasoning models). With tracing on, every response carries `x-trace-id`.
 
 Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
 can leave them out of eval results.
@@ -132,6 +155,65 @@ how many answers each policy had cut off.
 
 The table goes to `evals/results/results.md`.
 
+### Real providers, first 50 examples
+
+fast = gpt-oss-20b on Groq, strong = gemini-3.5-flash-lite, cascade threshold 0.7, `max_tokens` 40. Shadow cost
+at paid prices; nothing was paid.
+
+| Policy | n | Accuracy | Shadow cost / 1k req | Escalated to strong |
+|---|---|---|---|---|
+| fixed (always strong) | 50 | 100% | $0.0571 | |
+| rules (fast for classify) | 50 | 80% | $0.0355 | |
+| cascade, before | 50 | 86% | $0.0392 | 6% |
+| cascade, distrusting cut-off answers | 50 | 94% | $0.0513 | 28% |
+
+About a fifth of gpt-oss's answers ran out of `max_tokens` while it was still reasoning. The cascade used to
+take those half-answers at face value. Now it escalates them, which recovers 8 points of accuracy for 31% more
+cost. Replaying the cascade at other thresholds (`--sweep`) changes nothing between 0.5 and 0.9: every answer
+that finished reported confidence 0.9 or more, right or wrong, so self-reported confidence doesn't separate
+gpt-oss's mistakes, and the threshold stays at 0.7. The remaining gap to fixed is the truncation itself: the
+cascade pays for a wasted fast call before every escalation.
+
+### Reasoning budget: room for the fast tier to think
+
+gpt-oss (the `fast` tier) is a reasoning model: it thinks in hidden tokens that come out of `max_tokens`
+before it writes the answer. At the eval's `max_tokens` 40, about 22% of its answers ran out mid-thought
+and came back empty, so the cascade escalated them. `reasoning_budget` on a model adds that many tokens to
+the client's cap for that model only, so the client's cap still means "this long an answer". A cap is a
+ceiling, so answers that finish early cost the same; only the ones that need the room use it.
+
+- Config: `models.fast.reasoning_budget` (`FAST_REASONING_BUDGET`, default 0 = off until the real run says otherwise).
+- Per request: the `x-reasoning-budget: N` header overrides it (0-4096), for models that have the key.
+- `cascade.escalate_above_tokens` (`CASCADE_ESCALATE_ABOVE_TOKENS`, off by default): treat an answer that
+  used more than N output tokens as unsure. Long thinking may mark the hard examples, which is the signal
+  the cut-offs used to give for free.
+
+```bash
+# After: same 50 examples with 200 tokens of room, in its own cache file
+python evals/run_eval.py --policies cascade --limit 50 --sleep 2.5 --reasoning-budget 200 \
+  --cache evals/results/cache-rb200.jsonl
+# Before vs after, paired on the examples both files have
+python evals/run_eval.py --compare evals/results/cache.jsonl evals/results/cache-rb200.jsonl --policies cascade
+# Would "escalate long answers" beat both? Offline, strong answers taken from the old fixed rows
+python evals/run_eval.py --sweep-tokens --cache evals/results/cache-rb200.jsonl --fixed-from evals/results/cache.jsonl
+```
+
+Mock check (`mock-reasoner` thinks a median 20 tokens, so ~22% of answers get cut off at 40, like the real
+model; n=300 cascade runs, budget 0 vs 200; `MOCK_CASCADE_FIRST=mock-reasoner` on the mock gateway):
+
+| Metric | Budget 0 | Budget 200 | Change |
+|---|---|---|---|
+| First answer cut off | 22% | 0% | -22 pts |
+| Escalated | 22% | 0% | -22 pts |
+| Shadow cost / 1k req | $0.0342 | $0.0244 | -29% |
+| p95 latency | 1411 ms | 701 ms | -50% |
+| Accuracy | 90.7% | 87.3% | -3.3 pts |
+
+The mock shows the plumbing and the trade-off, not the answer: with room, nothing escalates, so cost and
+tail latency fall, but every answer now rests on the cheap model. In the mock, thinking length has nothing to
+do with being right, so the cut-offs were a random safety net and losing it costs accuracy. On real data the
+cut-offs may have been catching the hard examples; the real run (and `--sweep-tokens`) will tell.
+
 ### Pipeline check against the mock provider
 
 These numbers come from the **mock** provider (mock-small is right ~70% of the time, mock-large ~93%), so they
@@ -145,6 +227,25 @@ only show the pipeline works. They are not results about real models.
 
 On the mock, the cascade matches the large model's accuracy at 38% of its cost. The real-provider table
 replaces this one once it has been run.
+
+## Streaming
+
+`stream=true` works as with OpenAI: the gateway relays the provider's chunks as they arrive. Fallback and retries
+apply until the first byte; after that, a provider failure ends the stream with an error event. The last chunk
+carries the `x_gateway` block, including `ttft_ms` (time to first token). Token counts come from the provider's
+usage chunk, so shadow cost is the same as unstreamed. The cascade has to read a whole answer before deciding
+whether to escalate, so with `stream=true` it answers in one chunk. The web UI streams.
+
+Time to first token through the gateway against the mock (300 ms median latency, `loadtest/ttft.py`, n=100):
+
+| Mode | First token p50 | First token p95 | Full reply p50 |
+|---|---|---|---|
+| no stream | 292 ms | 577 ms | 292 ms |
+| stream | 82 ms | 177 ms | 311 ms |
+
+The mock sends its first token after a quarter of its latency, so this shows the gateway adds little on top of
+the provider (about 20 ms to the full reply), not how fast any real model is. Run
+`python loadtest/ttft.py --gateway http://localhost:8000 --model fast -n 10` for real numbers.
 
 ## Load testing
 
@@ -165,6 +266,10 @@ Smoke run on a laptop (30 users, 30 s, cascade policy, mock latency median 300 m
 
 With 30% of upstream calls failing, retries and fallback kept client-visible failures to about 1%, at the
 price of higher tail latency.
+
+Everything on at once (streaming, Redis with 2 worker processes, tracing to Tempo, reasoning budget available),
+50 users for 60 s, cascade policy, same mock: 3,395 requests, 0 failures, p50 370 ms, p95 1,500 ms, p99 2,200 ms.
+That matches the single-feature runs above, so the features don't cost more together than apart.
 
 ## Shared state across processes
 
@@ -221,10 +326,75 @@ Redis itself used 6 MB of RAM in these runs. It is capped at 64 MB; cache entrie
 Stopping Redis mid-run didn't fail a request: the gateway logged it, used in-memory state, and went back to
 Redis once it was up (`gateway_state_fallbacks_total` counts the switches, `/admin/status` shows `state`).
 
+## Tracing
+
+Every API request can produce an OpenTelemetry trace that shows where its time went and why it was routed
+the way it was. A cascade request whose second step fell back, for example:
+
+```
+POST /v1/chat/completions                 1.9 s   server span (FastAPI's own), status code
+└ route                                   policy=cascade, served_model=strong, attempts=3, shadow_cost_usd
+  └ cascade                               events: cascade.step fast confidence=0.40, cascade.escalate fast→strong
+    ├ model fast                          served by fast, no fallback
+    │ └ chat openai/gpt-oss-20b    0.4 s   gen_ai.* attributes: provider, tokens, finish reason
+    └ model strong                        fallback=true, served by big-open
+      ├ chat gemini-3.5-flash-lite  ✗      http 500, event retry.backoff 0.25 s
+      └ chat openai/gpt-oss-120b   1.1 s
+```
+
+Spans follow the OpenTelemetry GenAI conventions (`gen_ai.provider.name`, `gen_ai.request.model`,
+`gen_ai.usage.input_tokens`, ...). Prompts and answers are never recorded. Health checks, `/metrics` and the
+UI's files are not traced. A client can send a W3C `traceparent` header to join its own trace, and every traced
+response carries `x-trace-id`.
+
+Turn it on:
+
+```bash
+echo 'OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318' >> .env
+docker compose --profile tracing up -d          # adds Grafana Tempo (about 50 MB of RAM)
+```
+
+In Grafana, the **LLM Gateway** dashboard lists failed and slow requests as traces, and the latency panel
+carries exemplars: hover a dot to jump to that request's trace. Explore → Tempo searches everything else
+(TraceQL, e.g. `{span.gateway.fallback = true}`). Traces are kept for 3 days ([`deploy/tempo.yaml`](deploy/tempo.yaml)).
+On a small production box, leave the profile and the variable out: with no endpoint set, the gateway records
+nothing and the cost is a few no-op calls per request. On a busy box, `OTEL_TRACES_SAMPLER=parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG=0.1`
+keeps one trace in ten.
+
+Streamed requests are traced too: the upstream span covers connecting up to the first byte, and the server span
+ends with the last chunk. Their token counts arrive at the end of the stream, so they're on the request log and
+metrics rather than the `route` span. With `GATEWAY_WORKERS` above 1, metrics come from Prometheus's
+multiprocess mode, which keeps no exemplars: traces still work, but the dashboard's latency dots won't link to
+them. The default is one worker.
+
+### What tracing costs
+
+Measured in Docker on one machine, cascade policy, Locust with 30 users for 60 s, tracing off and on
+alternating, 3 rounds each (median of the rounds shown):
+
+| Mock upstream latency | Tracing | Requests | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| 300 ms, long tail (realistic) | off | 2,103 | 380 ms | 1,500 ms | 2,100 ms |
+| 300 ms, long tail (realistic) | on | 2,149 | 370 ms | 1,500 ms | 2,100 ms |
+| 20 ms, steady (exposes overhead) | off | 5,260 | 29 ms | 85 ms | 100 ms |
+| 20 ms, steady (exposes overhead) | on | 5,215 | 33 ms | 93 ms | 120 ms |
+
+With real model latencies the difference is lost in the noise. With a near-instant upstream it shows: about
+0.7 ms of extra gateway CPU per request (`python loadtest/trace_overhead.py`, in-process: 2.28 → 3.00 ms mean).
+
+The first version exported spans in the SDK's default batches of 512. Encoding a batch holds Python's GIL, so
+it stalled whichever request was running: the gateway's own p99 went from 4 ms to 20 ms in-process, and the
+20 ms-mock Locust p99 to 140 ms. Batches of 64 every 0.5 s cost the same in total but stall for less: 7 ms
+in-process, 120 ms under Locust.
+
+Tracing also exposed a wasted wait: after the last retry against a failing provider the router still slept a
+full backoff before trying the next model. With the default settings (2 retries, 0.25 s base) a dead provider
+now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
+
 ## Tests
 
 ```bash
-pytest -q        # 66 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 92 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -232,21 +402,24 @@ ruff check .
 ## Layout
 
 ```
-gateway/         FastAPI app, router (policies, fallback, retries), breaker, quota, cache, shared state (Redis),
-                 pricing, metrics, SQLite log, serve.py (multi-process start)
+gateway/         FastAPI app, router (policies, fallback, retries, reasoning budget), breaker, quota, cache,
+                 shared state (Redis), tracing (OpenTelemetry), pricing, metrics, SQLite log,
+                 serve.py (multi-process start)
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
-loadtest/        Locust scenario; shared_state.py checks limits hold across processes
-deploy/          Prometheus config, Grafana provisioning and dashboard
+loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across processes)
+deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```
 
 ## Roadmap
 
-1. Run the eval on real free tiers and replace the mock table with real numbers.
-2. Streaming (`stream=true`) with time-to-first-token metrics.
-3. ~~Move quota and cache state to Redis so several gateway replicas share them.~~ Done (see above).
-4. OpenTelemetry traces per request.
-5. Kubernetes (k3s + Helm) deploy.
-6. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.
+Done: streaming with time to first token, shared state in Redis, OpenTelemetry tracing, reasoning budget plumbing.
+
+1. Finish the real-provider eval (300 examples) and replace the mock table.
+2. Run the reasoning budget on real providers (`--reasoning-budget 200`, then `--compare` and `--sweep-tokens`)
+   and set `FAST_REASONING_BUDGET` from the result.
+3. Deploy on Oracle Cloud's free tier ([`deploy/ORACLE.md`](deploy/ORACLE.md)).
+4. Kubernetes (k3s + Helm) deploy.
+5. A vLLM backend on a rented GPU as one more route; the gateway itself doesn't change.

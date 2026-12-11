@@ -105,6 +105,20 @@ def test_fallback_on_server_error(env):
     assert gw["attempts"] == 4  # 3 tries on gemini (1 + 2 retries), then 1 on groq
 
 
+def test_no_backoff_after_the_last_retry(env):
+    client, fake, app = env
+    waits = []
+
+    async def sleep(s):
+        waits.append(s)
+
+    app.state.router.sleep = sleep
+    app.state.router.backoff = 0.25
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(500, text="boom"))
+    assert ask(client, model="strong").json()["x_gateway"]["served_model"] == "big-open"
+    assert waits == [0.25, 0.5]  # between gemini's 3 tries; none before falling back to big-open
+
+
 def test_429_skips_retries_and_cools_down(env):
     client, fake, app = env
     fake.set("generativelanguage.googleapis.com",
@@ -175,9 +189,90 @@ def test_missing_key_provider_is_skipped(env, monkeypatch):
     assert all(host != "generativelanguage.googleapis.com" for host, _ in fake.calls)
 
 
-def test_streaming_rejected(env):
-    client, _, _ = env
-    assert ask(client, stream=True).status_code == 400
+def sse_body(pieces, usage=None, done=True, extra=None):
+    lines = [f'data: {json.dumps({"id": "u", "object": "chat.completion.chunk", "model": "upstream", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]})}'
+             for p in pieces]
+    if extra:
+        lines.append(f"data: {json.dumps(extra)}")
+    if usage:
+        lines.append(f'data: {json.dumps({"id": "u", "object": "chat.completion.chunk", "choices": [], "usage": usage})}')
+    if done:
+        lines.append("data: [DONE]")
+    return "\n\n".join(lines) + "\n\n"
+
+
+def stream_events(r) -> list:
+    out = []
+    for line in r.text.splitlines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            out.append(json.loads(line[6:]))
+    return out
+
+
+def test_streaming_relays_chunks_with_ttft_and_cost(env):
+    client, fake, app = env
+    sent = []
+    usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+    fake.set("api.groq.com", lambda b: (sent.append(b), httpx.Response(
+        200, text=sse_body(["Hel", "lo"], usage), headers={"content-type": "text/event-stream"}))[1])
+    r = ask(client, model="fast", stream=True)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    assert r.text.rstrip().endswith("data: [DONE]")
+    events = stream_events(r)
+    text = "".join(c["delta"].get("content", "") for e in events for c in e.get("choices", []))
+    assert text == "Hello"
+    assert all(e["model"] == "fast" for e in events)
+    gw = events[-1]["x_gateway"]
+    assert gw["served_model"] == "fast" and gw["ttft_ms"] >= 0
+    assert gw["shadow_cost_usd"] == pytest.approx((100 * 0.17 + 20 * 0.36) / 1e6)
+    assert sent[0]["stream"] is True and sent[0]["stream_options"] == {"include_usage": True}
+    client.get("/health")  # let the background log write run
+    rows = app.state.log.query("SELECT status, ttft_ms, completion_tokens FROM requests")
+    assert rows[0]["status"] == "ok" and rows[0]["ttft_ms"] is not None and rows[0]["completion_tokens"] == 20
+
+
+def test_streaming_falls_back_before_first_byte(env):
+    client, fake, _ = env
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(500, text="boom"))
+    fake.set("api.groq.com", lambda b: httpx.Response(200, text=sse_body(["ok"])))
+    r = ask(client, model="strong", stream=True)
+    gw = stream_events(r)[-1]["x_gateway"]
+    assert gw["served_model"] == "big-open"
+
+
+def test_streaming_without_usage_estimates_tokens(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, text=sse_body(["x" * 400])))
+    gw = stream_events(ask(client, model="fast", stream=True))[-1]["x_gateway"]
+    assert gw["shadow_cost_usd"] > 0
+
+
+def test_streaming_upstream_error_event(env):
+    client, fake, app = env
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["par"], done=False, extra={"error": {"message": "overloaded"}})))
+    events = stream_events(ask(client, model="fast", stream=True))
+    assert events[-1]["error"]["type"] == "upstream_error"
+    assert app.state.router.breakers["groq"].core.failures == 1
+
+
+def test_streaming_corrects_quota_reservation(env):
+    # A stream reserves prompt estimate + max_tokens when it opens; once usage arrives the minute's
+    # token count must equal what the stream really used, not the reservation.
+    client, fake, app = env
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["ok"], usage={"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18})))
+    stream_events(ask(client, model="fast", stream=True))
+    assert app.state.router.quotas["groq"].core.snapshot()["tpm_used"] == 18
+
+
+def test_streaming_cascade_replays_one_chunk(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=completion('{"category": "dining", "confidence": 0.9}')))
+    r = ask(client, "TIM HORTONS", stream=True, headers={"x-routing-policy": "cascade"})
+    events = stream_events(r)
+    assert events[0]["choices"][0]["delta"]["content"].startswith('{"category"')
+    assert events[-1]["x_gateway"]["policy"] == "cascade"
 
 
 def test_metrics_and_request_log(env):
@@ -359,3 +454,95 @@ def test_empty_base_url_turns_provider_off(monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "")
     settings = load_settings(ROOT / "config/providers.yaml")
     assert settings.providers["ollama"].configured is False
+
+
+def test_streaming_works_behind_auth(secured):
+    r = ask(secured, model="fast", stream=True, headers={"authorization": f"Bearer {KEY}"})
+    assert r.status_code == 200 and r.text.rstrip().endswith("data: [DONE]")
+
+
+# ---------- reasoning budget ----------
+
+
+def capture(store: list, content: str, finish_reason: str = "stop"):
+    def handler(body):
+        store.append(body)
+        resp = completion(content)
+        resp["choices"][0]["finish_reason"] = finish_reason
+        return httpx.Response(200, json=resp)
+    return handler
+
+
+def test_reasoning_budget_header_raises_only_the_reasoning_models_cap(env):
+    client, fake, _ = env
+    groq, gemini = [], []
+    # The fast answer is cut off, so the cascade escalates to strong (gemini, no reasoning_budget key).
+    fake.set("api.groq.com", capture(groq, "", finish_reason="length"))
+    fake.set("generativelanguage.googleapis.com", capture(gemini, '{"category": "rent", "confidence": 0.95}'))
+    r = ask(client, "RENT", max_tokens=40, headers={"x-routing-policy": "cascade", "x-reasoning-budget": "200"})
+    assert r.status_code == 200
+    assert groq[0]["max_tokens"] == 240
+    assert gemini[0]["max_tokens"] == 40
+    assert "_reasoning_budget" not in groq[0]
+    trace = r.json()["x_gateway"]["trace"]
+    assert "reasoning_budget:fast=+200" in trace
+    assert "truncated:fast" in trace
+
+
+def test_reasoning_budget_defaults_to_config_and_zero_is_off(env):
+    client, fake, app = env
+    groq = []
+    fake.set("api.groq.com", capture(groq, '{"category": "rent", "confidence": 0.95}'))
+    ask(client, "a", model="fast", max_tokens=40)
+    assert groq[-1]["max_tokens"] == 40  # FAST_REASONING_BUDGET unset: off
+    app.state.router.s.models["fast"].reasoning_budget = 100
+    ask(client, "b", model="fast", max_tokens=40)
+    assert groq[-1]["max_tokens"] == 140
+    ask(client, "c", model="fast", max_tokens=40, headers={"x-reasoning-budget": "0"})
+    assert groq[-1]["max_tokens"] == 40  # the header overrides the config
+
+
+def test_reasoning_budget_header_is_validated(env):
+    client, _, _ = env
+    for bad in ("-1", "lots", "100000"):
+        r = ask(client, "x", model="fast", headers={"x-reasoning-budget": bad})
+        assert r.status_code == 400, bad
+
+
+def test_cascade_escalates_long_answers_when_configured(env):
+    client, fake, app = env
+    long_ok = completion('{"category": "rent", "confidence": 0.95}', completion_tokens=90)
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=long_ok))
+    r = ask(client, "RENT", headers={"x-routing-policy": "cascade"})
+    assert r.json()["x_gateway"]["served_model"] == "fast"  # off by default
+    app.state.router.s.routing["cascade"]["escalate_above_tokens"] = 60
+    r = ask(client, "RENT 2", headers={"x-routing-policy": "cascade"})
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "strong"
+    assert "long_answer:fast:90>60" in gw["trace"]
+
+
+def test_mock_config_loads_with_and_without_the_reasoner(monkeypatch):
+    monkeypatch.delenv("MOCK_CASCADE_FIRST", raising=False)
+    monkeypatch.delenv("MOCK_REASONING_BUDGET", raising=False)
+    s = load_settings(ROOT / "config/mock.yaml")
+    assert s.routing["cascade"]["steps"] == ["mock-small", "mock-large"]
+    assert s.models["mock-reasoner"].reasoning_budget == 0
+    monkeypatch.setenv("MOCK_CASCADE_FIRST", "mock-reasoner")
+    monkeypatch.setenv("MOCK_REASONING_BUDGET", "150")
+    s = load_settings(ROOT / "config/mock.yaml")
+    assert s.routing["cascade"]["steps"] == ["mock-reasoner", "mock-large"]
+    assert s.models["mock-reasoner"].reasoning_budget == 150
+
+
+def test_streaming_applies_reasoning_budget(env):
+    client, fake, _ = env
+    sent = []
+
+    def handler(body):
+        sent.append(body)
+        return httpx.Response(200, text=sse_body(["ok"]))
+    fake.set("api.groq.com", handler)
+    r = ask(client, model="fast", stream=True, max_tokens=40, headers={"x-reasoning-budget": "200"})
+    assert sent[0]["max_tokens"] == 240 and sent[0]["stream"] is True
+    assert "reasoning_budget:fast=+200" in stream_events(r)[-1]["x_gateway"]["trace"]

@@ -16,6 +16,16 @@ picks up where it stopped and never spends quota twice on the same example.
     # How would the cascade do at other confidence thresholds? Replays cached cascade and fixed
     # results offline, no requests. Needs rows recorded by this version (they carry the confidence).
     python evals/run_eval.py --sweep
+
+    # Give the fast tier's hidden reasoning 200 more tokens of room, in its own cache file so the
+    # results stay comparable, then compare the two runs on the examples both have:
+    python evals/run_eval.py --policies cascade --limit 50 --sleep 4 --reasoning-budget 200 \\
+        --cache evals/results/cache-rb200.jsonl
+    python evals/run_eval.py --compare evals/results/cache.jsonl evals/results/cache-rb200.jsonl
+
+    # With that room, would "escalate when the cheap model thought for long" do better? Offline replay:
+    python evals/run_eval.py --sweep-tokens --cache evals/results/cache-rb200.jsonl \\
+        --fixed-from evals/results/cache.jsonl
 """
 
 from __future__ import annotations
@@ -59,6 +69,90 @@ def parse_category(content: str) -> str | None:
             pass
     words = re.findall(r"[a-z]+", (content or "").lower())
     return next((w for w in words if w in CATEGORIES), None)
+
+
+def was_escalated(row: dict) -> bool:
+    return len(cascade_steps(row.get("trace") or [])) > 1
+
+
+def first_step_truncated(row: dict) -> bool:
+    """Was the cascade's first answer cut off by max_tokens? Older rows only know the final answer's
+    finish_reason, which is the first step's when the cascade didn't escalate."""
+    trace = row.get("trace") or []
+    if any(t.startswith("truncated:") for t in trace):
+        return True
+    return not was_escalated(row) and row.get("finish_reason") == "length"
+
+
+def summarize(rows: list[dict]) -> dict:
+    n = len(rows)
+    lats = [r["latency_ms"] for r in rows]
+    return {
+        "n": n,
+        "accuracy": sum(r["correct"] for r in rows) / n,
+        "escalated": sum(was_escalated(r) for r in rows) / n,
+        "cut_off": sum(first_step_truncated(r) for r in rows) / n,
+        "cost_per_1k": statistics.fmean(r["cost"] for r in rows) * 1000,
+        "p50": percentile(lats, 0.5),
+        "p95": percentile(lats, 0.95),
+    }
+
+
+def compare(a: dict, b: dict, policies: list[str], names: tuple[str, str]) -> str:
+    """Side by side, on the examples both cache files have for each policy, so the numbers are paired."""
+    lines = []
+    for policy in policies:
+        ra = {i: r for (p, i), r in a.items() if p == policy and r.get("ok")}
+        rb = {i: r for (p, i), r in b.items() if p == policy and r.get("ok")}
+        ids = sorted(ra.keys() & rb.keys())
+        if not ids:
+            continue
+        sa, sb = summarize([ra[i] for i in ids]), summarize([rb[i] for i in ids])
+        flips_up = sum(not ra[i]["correct"] and rb[i]["correct"] for i in ids)
+        flips_down = sum(ra[i]["correct"] and not rb[i]["correct"] for i in ids)
+        lines += [
+            f"### {policy}: {len(ids)} examples in both",
+            "",
+            f"| Metric | A: {names[0]} | B: {names[1]} | Change |",
+            "|---|---|---|---|",
+            "| Accuracy " + _pts(sa, sb, "accuracy", ".1%"),
+            "| Escalated to the next step " + _pts(sa, sb, "escalated"),
+            "| First answer cut off by max_tokens " + _pts(sa, sb, "cut_off"),
+            "| Shadow cost / 1k req " + _rel(sa, sb, "cost_per_1k", ".4f", pre="$"),
+            "| p50 latency " + _rel(sa, sb, "p50", ".0f", post=" ms"),
+            "| p95 latency " + _rel(sa, sb, "p95", ".0f", post=" ms"),
+            "",
+            f"B got {flips_up} examples right that A got wrong, and {flips_down} wrong that A got right.",
+            "",
+        ]
+    return "\n".join(lines).rstrip() if lines else "No policy has examples in both files."
+
+
+def _pts(sa: dict, sb: dict, k: str, fmt: str = ".0%") -> str:
+    return f"| {sa[k]:{fmt}} | {sb[k]:{fmt}} | {(sb[k] - sa[k]) * 100:+.1f} pts |"
+
+
+def _rel(sa: dict, sb: dict, k: str, fmt: str, pre: str = "", post: str = "") -> str:
+    return f"| {pre}{sa[k]:{fmt}}{post} | {pre}{sb[k]:{fmt}}{post} | {_pct_change(sa[k], sb[k])} |"
+
+
+def _pct_change(a: float, b: float) -> str:
+    return f"{(b - a) / a:+.0%}" if a else "n/a"
+
+
+def check_settings(cache: dict, budget: int | None, max_tokens: int) -> str | None:
+    """Rows in one cache file must come from one setup, or the table mixes two experiments. Rows from
+    before these fields existed were recorded with no reasoning budget."""
+    want = budget or 0
+    for row in cache.values():
+        have = row.get("reasoning_budget", 0) or 0
+        if have != want:
+            return (f"this cache file has rows recorded with --reasoning-budget {have}, not {want}; "
+                    "give this run its own file with --cache evals/results/cache-<name>.jsonl")
+        if "max_tokens" in row and row["max_tokens"] != max_tokens:
+            return (f"this cache file has rows recorded with --max-tokens {row['max_tokens']}, not {max_tokens}; "
+                    "give this run its own file with --cache")
+    return None
 
 
 def percentile(values: list[float], p: float) -> float:
@@ -135,10 +229,57 @@ def sweep(cache: dict, thresholds: list[float]) -> str:
     return "\n".join(lines)
 
 
+def sweep_tokens(cache: dict, fixed_rows: dict, thresholds: list[int]) -> str:
+    """Replay cascade.escalate_above_tokens offline: escalate when the first step's answer used more than N
+    output tokens (thinking included). Needs cascade rows recorded with this version (they carry
+    completion_tokens), ideally from a run with a reasoning budget so few answers were cut off. An example
+    that escalates takes the strong model's answer and cost from the fixed policy's row (fixed_rows), on
+    top of what the first step cost.
+    """
+    fixed = {i: r for (p, i), r in fixed_rows.items() if p == "fixed" and r.get("ok")}
+    rows = [r for (p, _), r in cache.items() if p == "cascade" and r.get("ok") and r.get("trace")]
+    tokens = sorted(r["completion_tokens"] for r in rows
+                    if not was_escalated(r) and isinstance(r.get("completion_tokens"), int))
+    if not tokens:
+        return "No cascade rows with token counts yet. Run the cascade with this version first."
+    lines = [
+        (f"Replay of escalate_above_tokens over {len(rows)} cascade examples. First-step answers that finished "
+        f"used {percentile(tokens, .5):.0f} output tokens (median), {percentile(tokens, .9):.0f} (p90), "
+        f"{tokens[-1]} (max)."),
+        "",
+        "| Escalate above | Accuracy | Escalated | Shadow cost / 1k req | Missing strong answers |",
+        "|---|---|---|---|---|",
+    ]
+    for t in [None, *thresholds]:
+        correct = cost = escalations = missing = n = 0
+        for r in rows:
+            first_tokens = r.get("completion_tokens")
+            if was_escalated(r):
+                escalations += 1
+                correct += r["correct"]
+                cost += r["cost"]
+            elif t is not None and isinstance(first_tokens, int) and first_tokens > t:
+                escalations += 1
+                if r["id"] not in fixed:
+                    missing += 1
+                    continue
+                correct += fixed[r["id"]]["correct"]
+                cost += r["cost"] + fixed[r["id"]]["cost"]
+            else:
+                correct += r["correct"]
+                cost += r["cost"]
+            n += 1
+        if n:
+            label = "off" if t is None else str(t)
+            lines.append(f"| {label} | {correct / n:.1%} | {escalations / len(rows):.0%} | "
+                         f"${cost / n * 1000:.4f} | {missing} |")
+    return "\n".join(lines)
+
+
 def report(cache: dict, policies: list[str]) -> str:
     lines = [
-        "| Policy | n | Accuracy | Shadow cost / 1k req | p50 latency | p95 latency | Models used |",
-        "|---|---|---|---|---|---|---|",
+        "| Policy | n | Accuracy | Shadow cost / 1k req | p50 latency | p95 latency | Escalated | Models used |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for policy in policies:
         rows = [r for (p, _), r in cache.items() if p == policy and r.get("ok")]
@@ -151,16 +292,25 @@ def report(cache: dict, policies: list[str]) -> str:
         for r in rows:
             models[r["served_model"]] = models.get(r["served_model"], 0) + 1
         mix = ", ".join(f"{m} {c * 100 // len(rows)}%" for m, c in sorted(models.items(), key=lambda x: -x[1]))
+        esc = f"{sum(was_escalated(r) for r in rows) / len(rows):.0%}" if policy == "cascade" else "-"
         lines.append(
             f"| {policy} | {len(rows)} | {acc:.1%} | ${cost:.4f} | {percentile(lats, .5):.0f} ms | "
-            f"{percentile(lats, .95):.0f} ms | {mix} |"
+            f"{percentile(lats, .95):.0f} ms | {esc} | {mix} |"
         )
     notes = []
     for policy in policies:
         rows = [r for (p, _), r in cache.items() if p == policy and r.get("ok") and "finish_reason" in r]
         cut = sum(r["finish_reason"] == "length" for r in rows)
         if cut:
-            notes.append(f"- {policy}: {cut} of {len(rows)} answers were cut off by max_tokens")
+            notes.append(f"- {policy}: {cut} of {len(rows)} final answers were cut off by max_tokens")
+        if policy == "cascade":
+            first = sum(first_step_truncated(r) for r in rows)
+            if first:
+                notes.append(f"- cascade: the first step's answer was cut off on {first} of {len(rows)} examples")
+        rt = [r["reasoning_tokens"] for r in rows if isinstance(r.get("reasoning_tokens"), int)]
+        if rt:
+            notes.append(f"- {policy}: final answers used {statistics.median(rt):.0f} reasoning tokens (median), "
+                         f"{percentile(rt, .95):.0f} (p95)")
     if notes:
         lines += ["", *notes]
     return "\n".join(lines)
@@ -182,7 +332,24 @@ def main() -> None:
     ap.add_argument("--refresh", nargs="*", default=[], metavar="POLICY",
                     help="re-send examples already cached for these policies (e.g. to record confidences)")
     ap.add_argument("--max-tokens", type=int, default=40)
+    ap.add_argument("--reasoning-budget", type=int, default=None, metavar="N",
+                    help="extra max_tokens room for reasoning models' hidden thinking (x-reasoning-budget); "
+                         "default: what the gateway's config says. Use its own --cache file.")
+    ap.add_argument("--sweep-tokens", action="store_true",
+                    help="replay cascade.escalate_above_tokens at several N (offline, no requests)")
+    ap.add_argument("--fixed-from", default=None, metavar="CACHE.jsonl",
+                    help="for --sweep-tokens: take the strong model's answers from this file's fixed rows "
+                         "(default: the --cache file). The budget doesn't change the strong model's answers.")
+    ap.add_argument("--compare", nargs=2, metavar=("A.jsonl", "B.jsonl"),
+                    help="compare two cache files on the examples both have (offline, no requests)")
     args = ap.parse_args()
+
+    if args.compare:
+        a, b = (load_cache(Path(f)) for f in args.compare)
+        pa, pb = (Path(f) for f in args.compare)
+        names = (pa.stem, pb.stem) if pa.stem != pb.stem else (f"{pa.parent.name}/{pa.stem}", f"{pb.parent.name}/{pb.stem}")
+        print(compare(a, b, args.policies, names))
+        return
 
     cache_path = Path(args.cache)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,9 +359,18 @@ def main() -> None:
         print(sweep(cache, [round(0.5 + 0.05 * i, 2) for i in range(11)]))
         return
 
+    if args.sweep_tokens:
+        fixed_rows = load_cache(Path(args.fixed_from)) if args.fixed_from else cache
+        print(sweep_tokens(cache, fixed_rows, [20, 25, 30, 35, 40, 50, 60, 80, 100, 150]))
+        return
+
     if not args.report_only:
+        if problem := check_settings(cache, args.reasoning_budget, args.max_tokens):
+            sys.exit(f"error: {problem}")
         examples = [json.loads(line) for line in Path(args.data).read_text().splitlines()]
         auth = {"authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+        if args.reasoning_budget is not None:
+            auth["x-reasoning-budget"] = str(args.reasoning_budget)
         with httpx.Client(timeout=120, headers=auth) as client, cache_path.open("a") as out:
             for policy in args.policies:
                 sent = 0
@@ -233,6 +409,10 @@ def main() -> None:
                         # Cache hits inside the gateway would understate latency; use client wall time.
                         "latency_ms": (time.perf_counter() - t0) * 1000, "cache_hit": gw["cache_hit"],
                         "finish_reason": choice.get("finish_reason"), "trace": gw.get("trace", []),
+                        "max_tokens": args.max_tokens, "reasoning_budget": args.reasoning_budget or 0,
+                        "completion_tokens": (data.get("usage") or {}).get("completion_tokens"),
+                        "reasoning_tokens": ((data.get("usage") or {}).get("completion_tokens_details") or {})
+                        .get("reasoning_tokens"),
                     }
                     cache[(policy, ex["id"])] = row
                     out.write(json.dumps(row) + "\n")

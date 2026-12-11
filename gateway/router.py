@@ -17,14 +17,18 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from opentelemetry.trace import SpanKind
+
 from . import metrics
 from .breaker import State
 from .config import ModelConfig, Settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
 from .state import LocalState
+from .tracing import event, fail, set_attrs, tracer
 
 POLICIES = ("fixed", "rules", "cascade")
+MAX_REASONING_BUDGET = 4096
 
 
 class NoRouteError(Exception):
@@ -53,6 +57,9 @@ class RouteResult:
     shadow_cost_usd: float
     latency_ms: float = 0.0
     trace: list[str] = field(default_factory=list)
+    ttft_ms: float | None = None  # time to first token, streamed requests only
+    stream: Any = None  # an open upstream httpx.Response when the request is streamed; the caller reads it
+    quota_reserved: int = 0  # tokens counted against the quota when a stream opened, corrected at its end
 
 
 def prompt_text(messages: list[dict]) -> str:
@@ -97,6 +104,38 @@ def answer_confidence(body: dict) -> float:
     return 0.3 if _HEDGES.search(content) else 0.9
 
 
+def apply_reasoning_budget(model: ModelConfig, payload: dict) -> tuple[dict, int]:
+    """The payload to send to `model`, and the reasoning budget added to its token cap.
+
+    Reasoning models (gpt-oss, say) spend hidden thinking tokens out of max_tokens before they write the
+    answer, so a cap sized for the answer can run out mid-thought and leave no answer at all. For a model
+    with `reasoning_budget` in the config, the gateway adds that budget to whichever cap the client sent
+    (max_tokens or max_completion_tokens). A cap is only a ceiling: answers that finish early cost the
+    same, so extra room is paid for only by requests that need it. A request can override the budget with
+    the x-reasoning-budget header (kept in payload["_reasoning_budget"]); models without the key ignore it.
+    """
+    out = {k: v for k, v in payload.items() if k != "_reasoning_budget"}
+    if model.reasoning_budget is None:
+        return out, 0
+    override = payload.get("_reasoning_budget")
+    budget = model.reasoning_budget if override is None else int(override)
+    if budget <= 0:
+        return out, 0
+    added = False
+    for key in ("max_tokens", "max_completion_tokens"):
+        if isinstance(out.get(key), int) and not isinstance(out.get(key), bool):
+            out[key] += budget
+            added = True
+    return out, (budget if added else 0)
+
+
+def _finish_reason(body: dict) -> str | None:
+    try:
+        return body["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 class Router:
     def __init__(self, settings: Settings, client: ProviderClient, state=None, sleep=asyncio.sleep):
         """state: where breakers, quotas and the cache live (gateway/state.py). Default: this process."""
@@ -130,20 +169,50 @@ class Router:
                 continue
             if "max_prompt_tokens" in cond and prompt_tokens > cond["max_prompt_tokens"]:
                 continue
+            event("routing.rule_matched", rule=self.s.routing.get("rules", []).index(rule), model=rule["model"])
             return rule["model"]
         raise NoRouteError("no routing rule matched", [])
 
     # ---------- public entry ----------
 
     async def route(
-        self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True
+        self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
+        stream: bool = False, reasoning_budget: int | None = None,
+    ) -> RouteResult:
+        """Route a request. With stream=True the result carries an open upstream stream, except for the
+        cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
+        with tracer.start_as_current_span("route", record_exception=False) as span:
+            set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
+            try:
+                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget)
+            except NoRouteError as e:
+                fail(span, str(e))
+                set_attrs(span, **{"gateway.errors": e.errors[:20]})
+                raise
+            set_attrs(span, **{
+                "gateway.policy": res.policy, "gateway.served_model": res.served_model,
+                "gateway.provider": res.provider, "gateway.attempts": res.attempts, "gateway.cache_hit": res.cache_hit,
+                "gateway.stream": res.stream is not None,
+            })
+            if res.stream is None:  # a stream's usage and cost are only known when it ends
+                set_attrs(span, **{
+                    "gateway.shadow_cost_usd": res.shadow_cost_usd, "gen_ai.usage.input_tokens": res.prompt_tokens,
+                    "gen_ai.usage.output_tokens": res.completion_tokens,
+                })
+            return res
+
+    async def _route(
+        self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool,
+        reasoning_budget: int | None = None,
     ) -> RouteResult:
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
         messages = payload["messages"]
         est_tokens = estimate_tokens(prompt_text(messages))
         task = task or (payload.get("metadata") or {}).get("task")
-        payload = {**payload, "_use_cache": use_cache}
+        payload = {**payload, "_use_cache": use_cache, "_stream": stream}
+        if reasoning_budget is not None:
+            payload["_reasoning_budget"] = reasoning_budget
 
         if requested != "auto":
             if requested not in self.s.models:
@@ -152,12 +221,13 @@ class Router:
             result = await self.call_with_fallback(requested, payload, est_tokens)
         else:
             policy = policy or self.default_policy()
+            event("routing.policy", policy=policy)
             if policy == "fixed":
                 result = await self.call_with_fallback(self.s.routing["fixed"]["model"], payload, est_tokens)
             elif policy == "rules":
                 result = await self.call_with_fallback(self.pick_by_rules(est_tokens, task), payload, est_tokens)
             elif policy == "cascade":
-                result = await self.run_cascade(payload, est_tokens)
+                result = await self.run_cascade({**payload, "_stream": False}, est_tokens)
             else:
                 raise ValueError(f"unknown policy {policy!r}; use one of {POLICIES}")
 
@@ -167,9 +237,23 @@ class Router:
         return result
 
     async def run_cascade(self, payload: dict, est_tokens: int) -> RouteResult:
+        with tracer.start_as_current_span("cascade", record_exception=False) as span:
+            try:
+                res = await self._run_cascade(payload, est_tokens)
+            except NoRouteError as e:
+                fail(span, str(e))
+                raise
+            set_attrs(span, **{"gateway.served_model": res.served_model, "gateway.shadow_cost_usd": res.shadow_cost_usd})
+            return res
+
+    async def _run_cascade(self, payload: dict, est_tokens: int) -> RouteResult:
         cfg = self.s.routing.get("cascade", {})
         steps: list[str] = cfg.get("steps", [])
         threshold = float(cfg.get("min_confidence", 0.7))
+        # A reasoning model that thinks for long is usually on a hard example. With this set, an answer that
+        # took more output tokens than this counts as unsure, whatever confidence it claims. Off when unset.
+        long_answer = cfg.get("escalate_above_tokens")
+        long_answer = int(long_answer) if long_answer not in (None, "") else None
         total_cost, total_attempts, trace = 0.0, 0, []
         last: RouteResult | None = None
         served: set[str] = set()
@@ -187,11 +271,20 @@ class Router:
             last = res
             served.add(res.served_model)
             conf = answer_confidence(res.body)
+            if _finish_reason(res.body) == "length":
+                trace.append(f"truncated:{res.served_model}")
+            elif long_answer and res.completion_tokens > long_answer and i < len(steps) - 1:
+                trace.append(f"long_answer:{res.served_model}:{res.completion_tokens}>{long_answer}")
+                event("cascade.long_answer", model=res.served_model, completion_tokens=res.completion_tokens,
+                      limit=long_answer)
+                conf = 0.0
             trace.append(f"cascade:{res.served_model}:confidence={conf:.2f}")
+            event("cascade.step", model=res.served_model, confidence=conf, threshold=threshold)
             remaining = [m for m in steps[i + 1 :] if m not in served]
             if conf >= threshold or not remaining:
                 break
             metrics.ESCALATIONS.labels(res.served_model, remaining[0]).inc()
+            event("cascade.escalate", from_model=res.served_model, to_model=remaining[0], confidence=conf)
         if last is None:
             raise NoRouteError("cascade: every step failed", trace)
         # The cascade pays for every step it ran, not just the last one.
@@ -211,8 +304,32 @@ class Router:
         return out
 
     async def call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        """Serve one logical model, falling back down its chain. Traced as one span per model asked for."""
+        with tracer.start_as_current_span(f"model {model_name}", record_exception=False) as span:
+            set_attrs(span, **{"gateway.model": model_name})
+            try:
+                res = await self._call_with_fallback(model_name, payload, est_tokens)
+            except NoRouteError as e:
+                fail(span, str(e))
+                set_attrs(span, **{"gateway.errors": e.errors[:20]})
+                raise
+            set_attrs(span, **{
+                "gateway.served_model": res.served_model, "gateway.provider": res.provider,
+                "gateway.attempts": res.attempts, "gateway.cache_hit": res.cache_hit,
+                "gateway.fallback": res.served_model != model_name,
+                "gateway.skipped_or_failed": [
+                    t for t in res.trace if not t.startswith(("served:", "cache:", "reasoning_budget:"))
+                ][:20],
+                "gateway.reasoning_budget": next(
+                    (int(t.rsplit("+", 1)[1]) for t in res.trace if t.startswith("reasoning_budget:")), None
+                ),
+            })
+            return res
+
+    async def _call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
         errors: list[str] = []
         attempts = 0
+        stream = payload.get("_stream", False)
         for name in self.candidates(model_name):
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
@@ -220,10 +337,13 @@ class Router:
                 errors.append(f"{name}: {provider.name} is not configured (no API key or base URL)")
                 continue
 
+            call_payload, budget = apply_reasoning_budget(model, payload)
+
             # Cache is per served model, so a fallback never returns another model's cached answer.
             cache_key = None
-            if self.cache is not None and payload.get("_use_cache", True):
-                params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_use_cache")}
+            if self.cache is not None and payload.get("_use_cache", True) and not stream:
+                params = {k: v for k, v in call_payload.items()
+                          if k not in ("messages", "model", "metadata", "stream", "_use_cache", "_stream")}
                 cache_key = self.cache.key(name, payload["messages"], params)
                 if (hit := await self.cache.get(cache_key)) is not None:
                     metrics.CACHE.labels("hit").inc()
@@ -243,7 +363,7 @@ class Router:
 
             # Every attempt counts against the provider's quota when it is sent, with a worst-case token
             # estimate that is corrected once the real usage is known.
-            reserve = est_tokens + (payload.get("max_tokens") or 256)
+            reserve = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
             for attempt in range(self.retries + 1):
                 if not await quota.acquire(reserve):
                     metrics.QUOTA_SKIPS.labels(provider.name).inc()
@@ -253,7 +373,10 @@ class Router:
                 attempts += 1
                 t0 = time.perf_counter()
                 try:
-                    result = await self.client.chat(provider, model, payload)
+                    if stream:
+                        upstream = await self._attempt(provider, model, call_payload, attempt, stream=True)
+                    else:
+                        result = await self._attempt(provider, model, call_payload, attempt)
                 except ProviderError as e:
                     metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                     kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
@@ -262,6 +385,7 @@ class Router:
                     if e.status == 429:
                         # Don't hammer a rate-limited provider; cool it down and move to the next model.
                         await quota.cooldown(e.retry_after or 30)
+                        event("provider.cooldown", provider=provider.name, seconds=e.retry_after or 30)
                         await breaker.release()
                         break
                     if not e.provider_fault:
@@ -277,22 +401,63 @@ class Router:
                         break
                     state = await breaker.record_failure()
                     metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
-                    if not e.retryable or state is not State.CLOSED:
-                        break
+                    if not e.retryable or state is not State.CLOSED or attempt == self.retries:
+                        break  # out of retries: go straight to the next model, don't wait a backoff first
+                    event("retry.backoff", provider=provider.name, attempt=attempt + 1, wait_s=self.backoff * (2**attempt))
                     await self.sleep(self.backoff * (2**attempt))
                     continue
 
-                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                 await breaker.record_success()
                 metrics.BREAKER_OPEN.labels(provider.name).set(0)
-                await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
+                notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
                 if name != model_name:
                     metrics.FALLBACKS.labels(model_name, name).inc()
+                if stream:
+                    # Token counts arrive at the end of the stream; the caller corrects the reservation then.
+                    return RouteResult(
+                        body={}, policy="", requested_model="", served_model=name, provider=provider.name,
+                        attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
+                        shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
+                        quota_reserved=reserve,
+                    )
+                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
                 if self.cache is not None and cache_key:
                     await self.cache.put(cache_key, result)
-                return self._result(model, provider.name, result, attempts, errors)
+                return self._result(model, provider.name, result, attempts, notes)
 
         raise NoRouteError(f"no model could serve {model_name!r}", errors)
+
+    async def _attempt(self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False):
+        """One upstream call, as a CLIENT span named and tagged per the OpenTelemetry GenAI conventions.
+        With stream=True it returns the open upstream response; the span then covers connecting up to the
+        response headers, and the rest of the stream shows in the server span, which ends at the last byte."""
+        attrs = {
+            "gen_ai.operation.name": "chat", "gen_ai.provider.name": provider.name,
+            "gen_ai.request.model": model.upstream, "gateway.model": model.name, "gateway.attempt": attempt + 1,
+            "gateway.stream": stream,
+        }
+        if (mt := payload.get("max_tokens")) is not None:
+            attrs["gen_ai.request.max_tokens"] = mt
+        with tracer.start_as_current_span(
+            f"chat {model.upstream}", kind=SpanKind.CLIENT, attributes=attrs, record_exception=False
+        ) as span:
+            try:
+                if stream:
+                    return await self.client.start_stream(provider, model, payload)
+                r = await self.client.chat(provider, model, payload)
+            except ProviderError as e:
+                kind = e.kind or (f"http_{e.status}" if e.status else "error")
+                set_attrs(span, **{"error.type": kind, "http.response.status_code": e.status})
+                fail(span, str(e))
+                raise
+            if span.is_recording():
+                choices = r.body.get("choices") or []
+                set_attrs(span, **{
+                    "gen_ai.usage.input_tokens": r.prompt_tokens, "gen_ai.usage.output_tokens": r.completion_tokens,
+                    "gen_ai.response.finish_reasons": [str(c.get("finish_reason")) for c in choices],
+                })
+            return r
 
     @staticmethod
     def _result(model: ModelConfig, provider: str, r: UpstreamResult, attempts: int, trace: list[str]) -> RouteResult:

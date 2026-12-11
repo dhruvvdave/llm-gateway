@@ -16,25 +16,28 @@ Headers the gateway understands:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest, multiprocess
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
 from .config import Settings, load_settings
-from .providers import ProviderClient
-from .router import NoRouteError, Router, UnknownModelError
+from .pricing import estimate_tokens, shadow_cost
+from .providers import ProviderClient, usage_tokens
+from .router import MAX_REASONING_BUDGET, NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
 from .state import make_state
+from .tracing import FASTAPI_TELEMETRY, current_trace_id, setup_tracing
 
 log = logging.getLogger("gateway")
 
@@ -62,6 +65,7 @@ def create_app(
     authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
+    tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -80,10 +84,20 @@ def create_app(
         await client.aclose()
         await state.close()
         app.state.log.close()
+        if tracer_provider is not None:
+            tracer_provider.force_flush(timeout_millis=2000)
 
-    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="llm-gateway", version="0.1.0", lifespan=lifespan, telemetry=FASTAPI_TELEMETRY)
 
     @app.middleware("http")
+    async def edge(request: Request, call_next):
+        response = await require_key(request, call_next)
+        # Hand the trace id back, so a slow or failed request can be looked up in Jaeger. Refused requests
+        # get it too. No header when tracing is off.
+        if trace_id := current_trace_id():
+            response.headers["x-trace-id"] = trace_id
+        return response
+
     async def require_key(request: Request, call_next):
         if auth.enabled and request.url.path.startswith(PROTECTED_PREFIXES):
             kid = authenticator.check_key(
@@ -118,12 +132,9 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/metrics")
-    async def prometheus_metrics():
-        if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):  # several workers (gateway/serve.py): add them all up
-            registry = CollectorRegistry()
-            multiprocess.MultiProcessCollector(registry)
-            return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    async def prometheus_metrics(request: Request):
+        data, media_type = metrics.exposition(request.headers.get("accept"))
+        return Response(data, media_type=media_type)
 
     @app.get("/v1/models")
     async def list_models():
@@ -151,6 +162,41 @@ def create_app(
             },
         }
 
+    def gateway_info(res) -> dict:
+        info = {
+            "policy": res.policy,
+            "requested_model": res.requested_model,
+            "served_model": res.served_model,
+            "provider": res.provider,
+            "attempts": res.attempts,
+            "cache_hit": res.cache_hit,
+            "latency_ms": round(res.latency_ms, 1),
+            "shadow_cost_usd": res.shadow_cost_usd,
+            "trace": res.trace,
+        }
+        if res.ttft_ms is not None:
+            info["ttft_ms"] = round(res.ttft_ms, 1)
+        return info
+
+    async def record(request: Request, res, run_tag: str | None, status: str = "ok", error: str | None = None,
+                     exemplar: dict | None = None):
+        metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, status).inc()
+        if status == "ok":
+            # The trace id as an exemplar links a latency point on the dashboard to its trace.
+            exemplar = exemplar or metrics.exemplar()
+            metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000, exemplar=exemplar)
+            if res.ttft_ms is not None:
+                metrics.TTFT.labels(res.served_model, res.provider).observe(res.ttft_ms / 1000, exemplar=exemplar)
+        metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
+        metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
+        metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
+        await request.app.state.log.write(
+            policy=res.policy, requested_model=res.requested_model, served_model=res.served_model,
+            provider=res.provider, status=status, attempts=res.attempts, cache_hit=int(res.cache_hit),
+            latency_ms=res.latency_ms, ttft_ms=res.ttft_ms, prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens, shadow_cost_usd=res.shadow_cost_usd, run_tag=run_tag, error=error,
+        )
+
     @app.post("/v1/chat/completions")
     async def chat_completions(
         req: ChatRequest,
@@ -159,16 +205,30 @@ def create_app(
         x_task: str | None = Header(default=None),
         x_run_tag: str | None = Header(default=None),
         x_cache: str | None = Header(default=None),
+        x_reasoning_budget: str | None = Header(default=None),
     ):
-        if req.stream:
-            return openai_error(400, "streaming is not supported yet; send stream=false", "invalid_request_error")
+        budget = None
+        if x_reasoning_budget is not None:
+            try:
+                budget = int(x_reasoning_budget)
+            except ValueError:
+                budget = -1
+            if not 0 <= budget <= MAX_REASONING_BUDGET:
+                return openai_error(
+                    400, f"x-reasoning-budget must be a whole number from 0 to {MAX_REASONING_BUDGET}",
+                    "invalid_request_error",
+                )
 
         router: Router = request.app.state.router
         payload = req.model_dump(exclude_none=True)
+        payload.pop("stream", None)
         policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
 
         try:
-            res = await router.route(payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass")
+            res = await router.route(
+                payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream,
+                reasoning_budget=budget,
+            )
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")
         except ValueError as e:
@@ -182,33 +242,105 @@ def create_app(
             )
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
-        metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, "ok").inc()
-        metrics.LATENCY.labels(res.served_model, res.provider).observe(res.latency_ms / 1000)
-        metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
-        metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
-        metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
+        headers = {"x-gateway-model": res.served_model, "x-gateway-policy": res.policy}
+        if req.stream:
+            if res.stream is not None:
+                gen = relay_stream(request, res, x_run_tag, payload["messages"])
+            else:
+                gen = replay_as_stream(request, res, x_run_tag)
+            return StreamingResponse(gen, media_type="text/event-stream", headers={**headers, "cache-control": "no-cache"})
 
-        await request.app.state.log.write(
-            policy=res.policy, requested_model=res.requested_model, served_model=res.served_model,
-            provider=res.provider, status="ok", attempts=res.attempts, cache_hit=int(res.cache_hit),
-            latency_ms=res.latency_ms, prompt_tokens=res.prompt_tokens, completion_tokens=res.completion_tokens,
-            shadow_cost_usd=res.shadow_cost_usd, run_tag=x_run_tag, error=None,
-        )
-
+        await record(request, res, x_run_tag)
         body = dict(res.body)
         body["model"] = res.served_model
-        body["x_gateway"] = {
-            "policy": res.policy,
-            "requested_model": res.requested_model,
-            "served_model": res.served_model,
-            "provider": res.provider,
-            "attempts": res.attempts,
-            "cache_hit": res.cache_hit,
-            "latency_ms": round(res.latency_ms, 1),
-            "shadow_cost_usd": res.shadow_cost_usd,
-            "trace": res.trace,
-        }
-        return JSONResponse(body, headers={"x-gateway-model": res.served_model, "x-gateway-policy": res.policy})
+        body["x_gateway"] = gateway_info(res)
+        return JSONResponse(body, headers=headers)
+
+    def sse(obj) -> str:
+        return f"data: {json.dumps(obj, separators=(',', ':'))}\n\n"
+
+    async def replay_as_stream(request: Request, res, run_tag: str | None):
+        """A result that couldn't be streamed (the cascade judges whole answers) sent as one SSE chunk,
+        so clients that asked for a stream still get one. Its time to first token is its full latency."""
+        res.ttft_ms = res.latency_ms
+        await record(request, res, run_tag)
+        body = res.body
+        base = {"id": body.get("id", "gw"), "object": "chat.completion.chunk", "created": body.get("created", 0),
+                "model": res.served_model}
+        for i, choice in enumerate(body.get("choices") or []):
+            msg = choice.get("message") or {}
+            delta = {"role": "assistant", "content": msg.get("content") or ""}
+            yield sse({**base, "choices": [{"index": i, "delta": delta, "finish_reason": choice.get("finish_reason")}]})
+        yield sse({**base, "choices": [], "usage": body.get("usage"), "x_gateway": gateway_info(res)})
+        yield "data: [DONE]\n\n"
+
+    async def settle_stream(router: Router, res, error: str | None, request: Request, run_tag: str | None, status: str,
+                            exemplar: dict | None):
+        """After a stream ends: correct the quota reservation made when it opened (worst case: prompt
+        estimate + max_tokens) to what it really used, count a broken stream against the breaker, log it."""
+        await router.quotas[res.provider].add_tokens(res.prompt_tokens + res.completion_tokens - res.quota_reserved)
+        if error:
+            await router.breakers[res.provider].record_failure()
+        await record(request, res, run_tag, status, error, exemplar)
+
+    async def relay_stream(request: Request, res, run_tag: str | None, messages: list[dict]):
+        """Pass the upstream SSE stream through, chunk by chunk, measuring time to first token and
+        collecting usage for shadow cost. Ends with a chunk carrying the x_gateway block."""
+        router: Router = request.app.state.router
+        model = settings.models[res.served_model]
+        started = time.perf_counter() - res.latency_ms / 1000  # latency_ms so far = routing + connect
+        prompt_estimate = estimate_tokens(prompt_text(messages))
+        text, usage, error, done, client_gone = [], None, None, False, False
+        try:
+            async for line in res.stream.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    done = True
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if "error" in chunk:
+                    error = str(chunk["error"])[:500]
+                    break
+                usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
+                chunk.pop("x_groq", None)
+                for choice in chunk.get("choices") or []:
+                    if piece := (choice.get("delta") or {}).get("content"):
+                        if res.ttft_ms is None:
+                            res.ttft_ms = (time.perf_counter() - started) * 1000
+                        text.append(piece)
+                chunk["model"] = res.served_model
+                yield sse(chunk)
+            done = done or error is None
+        except httpx.HTTPError as e:
+            error = f"{res.provider}: stream broke: {type(e).__name__} {e}"
+        except (GeneratorExit, asyncio.CancelledError):
+            client_gone = True  # the client stopped reading; not the provider's fault
+            raise
+        finally:
+            await res.stream.aclose()
+            res.latency_ms = (time.perf_counter() - started) * 1000
+            if usage:
+                res.prompt_tokens, res.completion_tokens = usage_tokens(usage)
+            else:  # provider sent no usage: estimate, so shadow cost isn't silently zero
+                res.prompt_tokens = prompt_estimate
+                res.completion_tokens = estimate_tokens("".join(text))
+            res.shadow_cost_usd = shadow_cost(model, res.prompt_tokens, res.completion_tokens)
+            status = "ok" if done and not error else ("cancelled" if client_gone else "error")
+            # The client may have gone away; don't await anything it could cancel.
+            asyncio.get_running_loop().create_task(
+                settle_stream(router, res, error, request, run_tag, status, metrics.exemplar())
+            )
+        if error:
+            yield sse({"error": {"message": error, "type": "upstream_error"}})
+        else:
+            yield sse({"id": "gw", "object": "chat.completion.chunk", "created": int(time.time()),
+                       "model": res.served_model, "choices": [], "x_gateway": gateway_info(res)})
+        yield "data: [DONE]\n\n"
 
     return app
 

@@ -59,8 +59,13 @@ models:
     upstream: openai/gpt-oss-20b
     tier: 1
     price: {input: 0.17, output: 0.36}   # Groq model page, Dec 2026
-    # gpt-oss is a reasoning model; keep reasoning short for classification.
+    # gpt-oss is a reasoning model; keep reasoning short for classification. "low" is the lowest Groq offers.
     params: {reasoning_effort: low}
+    # Its hidden reasoning comes out of max_tokens, so a small cap can end mid-thought with no answer
+    # (about 22% of eval answers at max_tokens 40). The gateway adds this many tokens to the client's cap
+    # for this model; only requests that need the room use it. 0 = off. Measure before changing it:
+    # python evals/run_eval.py --reasoning-budget N ... (see README, "Reasoning budget").
+    reasoning_budget: ${FAST_REASONING_BUDGET:-0}
 
   strong:
     provider: gemini
@@ -76,6 +81,7 @@ models:
     upstream: openai/gpt-oss-120b
     tier: 2
     price: {input: 0.15, output: 0.60}
+    reasoning_budget: 0   # a reasoning model too; 0 = off, but x-reasoning-budget applies to it
 
   backup:
     provider: openrouter
@@ -122,6 +128,10 @@ routing:
     # Try cheap first; escalate if the answer looks unsure.
     steps: [fast, strong]
     min_confidence: 0.7
+    # Escalate when a step's answer used more than this many output tokens (thinking included): a long think
+    # usually means a hard example. Only useful with fast's reasoning_budget on. Off (empty) by default;
+    # pick N with `python evals/run_eval.py --sweep-tokens` first.
+    escalate_above_tokens: ${CASCADE_ESCALATE_ABOVE_TOKENS:-}
 
 reliability:
   retries: 2

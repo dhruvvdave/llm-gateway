@@ -60,6 +60,10 @@ class ModelConfig:
     price_input: float  # USD per 1M tokens
     price_output: float
     params: dict[str, Any] = field(default_factory=dict)  # defaults sent upstream, e.g. reasoning_effort
+    # Reasoning models spend hidden "thinking" tokens out of max_tokens before they write the answer. The
+    # gateway adds this many tokens to a client's max_tokens for this model, so the client's cap stays a cap
+    # on the answer. None means "not a reasoning model": the x-reasoning-budget header doesn't apply.
+    reasoning_budget: int | None = None
 
 
 @dataclass
@@ -71,6 +75,18 @@ class Settings:
     reliability: dict[str, Any]
     cache: dict[str, Any]
     db_path: str = "data/requests.db"
+
+
+def _opt_int(value: Any) -> int | None:
+    """An int from YAML or an expanded ${VAR:-default} string; None when the key is absent."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return 0
+    n = int(value)
+    if n < 0:
+        raise ValueError(f"reasoning_budget must be >= 0, got {n}")
+    return n
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -96,6 +112,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             price_input=float(m.get("price", {}).get("input", 0)),
             price_output=float(m.get("price", {}).get("output", 0)),
             params=m.get("params") or {},
+            reasoning_budget=_opt_int(m.get("reasoning_budget")),
         )
         for name, m in raw["models"].items()
     }

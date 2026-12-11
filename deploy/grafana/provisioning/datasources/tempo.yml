@@ -1,0 +1,8 @@
+# Traces, when the `tracing` compose profile runs Tempo and the gateway has OTEL_EXPORTER_OTLP_ENDPOINT set.
+# Without Tempo this data source is simply empty.
+apiVersion: 1
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200

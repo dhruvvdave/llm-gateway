@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 PANELS = [
-    # (title, type, unit, [(expr, legend)], width)
+    # (title, type, unit, [(expr, legend)], width); a TraceQL query (from Tempo) when the title is in TRACE_PANELS
     ("Requests / s by model", "timeseries", "reqps",
      [('sum by (model) (rate(gateway_requests_total{status="ok"}[1m]))', "{{model}}")], 12),
     ("Error rate", "timeseries", "percentunit",
@@ -12,6 +12,9 @@ PANELS = [
     ("Latency p50 / p95 / p99", "timeseries", "s",
      [(f"histogram_quantile({q}, sum by (le) (rate(gateway_request_latency_seconds_bucket[1m])))", f"p{int(q*100)}")
       for q in (0.5, 0.95, 0.99)], 12),
+    ("Time to first token p50 / p95 (streamed)", "timeseries", "s",
+     [(f"histogram_quantile({q}, sum by (le) (rate(gateway_ttft_seconds_bucket[1m])))", f"p{int(q*100)}")
+      for q in (0.5, 0.95)], 12),
     ("p95 latency by provider (upstream calls)", "timeseries", "s",
      [("histogram_quantile(0.95, sum by (le, provider) (rate(gateway_upstream_latency_seconds_bucket[1m])))", "{{provider}}")], 12),
     ("Shadow cost (USD / hour, at paid prices)", "timeseries", "currencyUSD",
@@ -29,20 +32,37 @@ PANELS = [
      [("max by (provider) (gateway_breaker_open)", "{{provider}}")], 12),
     ("Quota skips (429s avoided)", "timeseries", "short",
      [("sum by (provider) (increase(gateway_quota_skips_total[5m]))", "{{provider}}")], 12),
+    # Traces need the `tracing` compose profile and OTEL_EXPORTER_OTLP_ENDPOINT; otherwise these stay empty.
+    ("Failed requests (traces)", "table", "short",
+     [('{resource.service.name=~"llm-gateway.*" && kind=server && status=error}', "")], 12),
+    ("Slow requests over 3 s (traces)", "table", "short",
+     [('{resource.service.name=~"llm-gateway.*" && kind=server && duration > 3s}', "")], 12),
 ]
+TRACE_PANELS = {"Failed requests (traces)", "Slow requests over 3 s (traces)"}
+# Latency points carry trace ids (Prometheus exemplars): hovering one links to its trace in Tempo.
+EXEMPLAR_PANELS = {"Latency p50 / p95 / p99", "Time to first token p50 / p95 (streamed)"}
+
+
+def targets(title: str, queries) -> list[dict]:
+    if title in TRACE_PANELS:
+        return [{"datasource": {"type": "tempo", "uid": "tempo"}, "queryType": "traceql", "query": q,
+                 "limit": 20, "tableType": "traces", "refId": chr(65 + j)} for j, (q, _) in enumerate(queries)]
+    return [{"expr": e, "legendFormat": leg, "refId": chr(65 + j), "exemplar": title in EXEMPLAR_PANELS}
+            for j, (e, leg) in enumerate(queries)]
 
 
 def build() -> dict:
     panels, x, y = [], 0, 0
-    for i, (title, kind, unit, targets, w) in enumerate(PANELS):
+    for i, (title, kind, unit, queries, w) in enumerate(PANELS):
         if x + w > 24:
             x, y = 0, y + 8
         panels.append({
             "id": i + 1, "title": title, "type": kind,
-            "datasource": {"type": "prometheus", "uid": "prometheus"},
+            "datasource": {"type": "tempo", "uid": "tempo"} if title in TRACE_PANELS
+            else {"type": "prometheus", "uid": "prometheus"},
             "gridPos": {"x": x, "y": y, "w": w, "h": 8},
             "fieldConfig": {"defaults": {"unit": unit}, "overrides": []},
-            "targets": [{"expr": e, "legendFormat": leg, "refId": chr(65 + j)} for j, (e, leg) in enumerate(targets)],
+            "targets": targets(title, queries),
         })
         x += w
     return {

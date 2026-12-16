@@ -151,7 +151,7 @@ class Router:
             for name in settings.providers
         }
         self.quotas = {
-            name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"))
+            name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"), p.limits.get("tpd"))
             for name, p in settings.providers.items()
         }
         self.retries = int(settings.reliability.get("retries", 2))

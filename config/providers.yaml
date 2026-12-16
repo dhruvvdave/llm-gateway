@@ -21,7 +21,8 @@ providers:
     limits:                      # free tier, per model in reality; tracked per provider here (conservative)
       rpm: 30
       rpd: 1000
-      tpm: 8000                  # also 200K tokens/day, not tracked yet
+      tpm: 8000
+      tpd: 200000                # tokens per day; the gateway routes around Groq before it runs out
 
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai

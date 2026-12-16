@@ -120,6 +120,43 @@ async def test_quota_token_corrections(state):
     assert (await q.snapshot())["tpm_used"] == 0
 
 
+async def test_quota_daily_tokens(state):
+    st, clock = state
+    q = st.quota("p", rpm=None, rpd=None, tpm=None, tpd=1000)
+    assert await q.acquire(600)
+    clock.t += 3600
+    assert not await q.acquire(500)  # the minute rolled over, the day didn't
+    await q.add_tokens(-400)  # the first answer used 200
+    snap = await q.snapshot()
+    assert (snap["tpd_used"], snap["tpd_limit"]) == (200, 1000)
+    assert await q.acquire(800)
+    assert not await q.acquire(1)
+    clock.t += 86_400 - 3600 + 60  # the first request's minute leaves the window; its later correction not yet
+    assert (await q.snapshot())["tpd_used"] == 400
+    clock.t += 3600
+    assert (await q.snapshot())["tpd_used"] == 0 and await q.acquire(1000)
+
+
+async def test_quota_daily_tokens_errs_high_at_the_edge(state):
+    st, clock = state
+    clock.t = 60 * 1000  # the start of a minute
+    q = st.quota("p", rpm=None, rpd=None, tpm=None, tpd=100)
+    clock.t += 30
+    assert await q.acquire(100)
+    clock.t += 86_400 - 1  # 24 h after the request but not after the end of its minute: still counted
+    assert not await q.acquire(1)
+    clock.t += 31
+    assert await q.acquire(100)
+
+
+async def test_quota_without_tpd_reports_none(state):
+    st, _ = state
+    q = st.quota("p", rpm=5, rpd=None, tpm=None)
+    assert await q.acquire(10)
+    snap = await q.snapshot()
+    assert snap["tpd_limit"] is None and snap["rpm_used"] == 1
+
+
 async def test_unlimited_quota_still_honours_cooldown(state):
     st, clock = state
     q = st.quota("p", rpm=None, rpd=None, tpm=None)

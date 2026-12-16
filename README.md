@@ -31,6 +31,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Shared state in Redis | throughput, 1 → 2 processes | 260 req/s | 432 req/s | [Shared state](#shared-state-across-processes) |
 | Tracing | p50 / p99 at a 20 ms mock, off → on | 29 / 100 ms | 33 / 120 ms | [Tracing](#tracing) |
 | Tracing found a wasted backoff | failover from a dead provider | 1.75 s | 0.75 s | [Tracing](#tracing) |
+| Daily token limit tracked | 429s from Groq in a simulated day past its 200K tokens | 1,202 | 0 | [Models and limits](#models-and-limits) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -43,7 +44,7 @@ helps accuracy.
 | API | `POST /v1/chat/completions` (with or without `stream=true`) and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
 | Routing policies | **fixed** (always one model), **rules** (by prompt length and task), **cascade** (cheap model first, escalate when its answer reports low confidence). |
 | Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes. |
-| Quota-aware routing | Tracks each provider's RPM, RPD and TPM in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
+| Quota-aware routing | Tracks each provider's requests per minute and per day and tokens per minute and per day in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
 | Reasoning budget | Reasoning models (gpt-oss) think out of `max_tokens`. `reasoning_budget` on a model adds room on top of the client's cap for that model only; `x-reasoning-budget: N` overrides it per request. Off by default. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
@@ -127,6 +128,22 @@ Everything lives in [`config/providers.yaml`](config/providers.yaml): providers,
 models (`local-small`, `fast`, `strong`, `big-open`, `backup`), their paid prices for shadow cost, fallback
 chains and policy settings. **Free-tier limits and model IDs drift**; check each provider's console and
 edit the YAML, not the code.
+
+A provider's `limits` take `rpm`, `rpd` (requests per minute and day), `tpm` and `tpd` (tokens per minute and
+day). Groq's free tier allows 200K tokens a day; once those are gone it answers every request with a 429, and
+before `tpd` was tracked the gateway found out by asking. A simulated day against a fake Groq that enforces the
+limit, one 420-token request every 30 s with `fast` falling back to the local model
+(`python loadtest/daily_tokens.py`):
+
+| Gateway | Requests | Served | Served by Groq | Groq 429s | Served by fallback |
+|---|---|---|---|---|---|
+| tpd off (before) | 2880 | 2880 | 476 | 1,202 | 2404 |
+| tpd on (after) | 2880 | 2880 | 476 | 0 | 2404 |
+
+Every request was served either way, but before, 1,202 of them first made a round trip to Groq just to be
+refused, adding that call's latency and counting against the key. Day tokens are counted per minute with a
+running total, in memory and in Redis alike, so a check costs the same however many requests the day holds
+(Redis acquire p50 0.93 ms with or without `tpd`).
 
 Use only synthetic data. Some free tiers may train on prompts.
 

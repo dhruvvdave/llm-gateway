@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -52,6 +53,9 @@ class RequestLog:
         self._conn.executescript(INDEXES)
         self._conn.commit()
         self._lock = asyncio.Lock()
+        # One connection, used from worker threads (writes, prunes, /admin/usage) and the event loop
+        # (tests, scripts): Python's sqlite3 doesn't serialize that for us.
+        self._conn_lock = threading.Lock()
         self._pending: list[dict] = []
         self._batch: asyncio.Future | None = None
 
@@ -80,7 +84,7 @@ class RequestLog:
         groups: dict[tuple, list[tuple]] = {}
         for row in rows:
             groups.setdefault(tuple(row), []).append(tuple(row.values()))
-        with self._conn:  # one transaction
+        with self._conn_lock, self._conn:  # one transaction
             for cols, values in groups.items():
                 marks = ", ".join("?" for _ in cols)
                 self._conn.executemany(f"INSERT INTO requests ({', '.join(cols)}) VALUES ({marks})", values)
@@ -96,7 +100,7 @@ class RequestLog:
                 return deleted
 
     def _delete_batch(self, before: float, batch: int) -> int:
-        with self._conn:
+        with self._conn_lock, self._conn:
             cur = self._conn.execute(
                 "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE ts < ? ORDER BY id LIMIT ?)",
                 (before, batch),
@@ -104,8 +108,10 @@ class RequestLog:
             return cur.rowcount
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-        self._conn.row_factory = sqlite3.Row
-        return list(self._conn.execute(sql, params))
+        with self._conn_lock:
+            cur = self._conn.cursor()
+            cur.row_factory = sqlite3.Row
+            return list(cur.execute(sql, params))
 
     def usage(self, since: float) -> list[dict]:
         """Per key since a time: requests, errors, cache hits, tokens, shadow cost, mean latency."""
@@ -121,4 +127,5 @@ class RequestLog:
         return [dict(r) for r in rows]
 
     def close(self) -> None:
-        self._conn.close()
+        with self._conn_lock:
+            self._conn.close()

@@ -301,6 +301,10 @@ class Router:
         # took more output tokens than this counts as unsure, whatever confidence it claims. Off when unset.
         long_answer = cfg.get("escalate_above_tokens")
         long_answer = int(long_answer) if long_answer not in (None, "") else None
+        # When a step's model is unavailable (quota, 429, breaker) its fallback chain may serve a weaker model,
+        # e.g. fast -> local-small. That answer still claims high confidence, so by default the cascade treats
+        # it as unsure and moves on: a weaker model must not stand in for the step the cascade is judging.
+        trust_weaker = str(cfg.get("trust_weaker_fallback", "false")).strip().lower() in ("1", "true", "yes")
         total_cost, total_attempts, trace = 0.0, 0, []
         last: RouteResult | None = None
         served: set[str] = set()
@@ -321,8 +325,14 @@ class Router:
             last = res
             served.add(res.served_model)
             conf = answer_confidence(res.body)
+            served_cfg, step_cfg = self.s.models.get(res.served_model), self.s.models.get(model)
             if _finish_reason(res.body) == "length":
                 trace.append(f"truncated:{res.served_model}")
+            elif (not trust_weaker and served_cfg and step_cfg and served_cfg.tier < step_cfg.tier
+                  and i < len(steps) - 1):
+                trace.append(f"weaker_fallback:{res.served_model}<{model}")
+                event("cascade.weaker_fallback", model=res.served_model, step=model)
+                conf = 0.0
             elif long_answer and res.completion_tokens > long_answer and i < len(steps) - 1:
                 trace.append(f"long_answer:{res.served_model}:{res.completion_tokens}>{long_answer}")
                 event("cascade.long_answer", model=res.served_model, completion_tokens=res.completion_tokens,

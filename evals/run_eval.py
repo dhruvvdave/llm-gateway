@@ -86,6 +86,26 @@ def first_step_truncated(row: dict) -> bool:
     return not was_escalated(row) and row.get("finish_reason") == "length"
 
 
+_SKIP = re.compile(r"^([\w./-]+)(?: attempt \d+)?: (.+)$")
+
+
+def fallback_reasons(row: dict) -> list[str]:
+    """Why a model in the row's route was skipped or failed ("fast: groq near quota", ...), from the trace.
+    Empty when every model asked for answered itself."""
+    out = []
+    for t in row.get("trace") or []:
+        if m := _SKIP.match(t):
+            out.append(f"{m.group(1)}: {m.group(2)[:80]}")
+    return out
+
+
+def cut_off_known(row: dict) -> bool:
+    """Rows recorded before the gateway traced truncation can't say whether an escalated first answer
+    was cut off."""
+    trace = row.get("trace") or []
+    return "max_tokens" in row or not was_escalated(row) or any(t.startswith("truncated:") for t in trace)
+
+
 def summarize(rows: list[dict]) -> dict:
     n = len(rows)
     lats = [r["latency_ms"] for r in rows]
@@ -93,7 +113,8 @@ def summarize(rows: list[dict]) -> dict:
         "n": n,
         "accuracy": sum(r["correct"] for r in rows) / n,
         "escalated": sum(was_escalated(r) for r in rows) / n,
-        "cut_off": sum(first_step_truncated(r) for r in rows) / n,
+        "cut_off": (sum(first_step_truncated(r) for r in rows) / n) if all(map(cut_off_known, rows)) else None,
+        "fallback": sum(bool(fallback_reasons(r)) for r in rows) / n,
         "cost_per_1k": statistics.fmean(r["cost"] for r in rows) * 1000,
         "p50": percentile(lats, 0.5),
         "p95": percentile(lats, 0.95),
@@ -160,6 +181,7 @@ def compare(a: dict, b: dict, policies: list[str], names: tuple[str, str]) -> st
             "| Accuracy " + _pts(sa, sb, "accuracy", ".1%"),
             "| Escalated to the next step " + _pts(sa, sb, "escalated"),
             "| First answer cut off by max_tokens " + _pts(sa, sb, "cut_off"),
+            "| A model was skipped or failed (fallback) " + _pts(sa, sb, "fallback"),
             "| Shadow cost / 1k req " + _rel(sa, sb, "cost_per_1k", ".4f", pre="$"),
             "| p50 latency " + _rel(sa, sb, "p50", ".0f", post=" ms"),
             "| p95 latency " + _rel(sa, sb, "p95", ".0f", post=" ms"),
@@ -172,6 +194,9 @@ def compare(a: dict, b: dict, policies: list[str], names: tuple[str, str]) -> st
 
 
 def _pts(sa: dict, sb: dict, k: str, fmt: str = ".0%") -> str:
+    if sa[k] is None or sb[k] is None:
+        show = ["n/a (older rows)" if v is None else f"{v:{fmt}}" for v in (sa[k], sb[k])]
+        return f"| {show[0]} | {show[1]} | - |"
     return f"| {sa[k]:{fmt}} | {sb[k]:{fmt}} | {(sb[k] - sa[k]) * 100:+.1f} pts |"
 
 
@@ -319,6 +344,56 @@ def sweep_tokens(cache: dict, fixed_rows: dict, thresholds: list[int]) -> str:
     return "\n".join(lines)
 
 
+def replay_escalate(cache: dict, fixed_rows: dict, models: list[str]) -> str:
+    """Replay "escalate when the cheap step was served by one of `models`" (cascade.trust_weaker_fallback
+    off) on recorded cascade rows, offline. Such a row takes the strong model's answer and cost from the
+    fixed policy's row, on top of what it already cost."""
+    fixed = {i: r for (p, i), r in fixed_rows.items() if p == "fixed" and r.get("ok")}
+    rows = [r for (p, _), r in cache.items() if p == "cascade" and r.get("ok")]
+    if not rows:
+        return "No cascade rows in this cache file."
+    by_model: dict[str, list[bool]] = {}
+    for r in rows:
+        by_model.setdefault(r["served_model"], []).append(r["correct"])
+    lines = [
+        "Accuracy by the model that answered, as recorded:",
+        "",
+        "| Served by | n | Accuracy |",
+        "|---|---|---|",
+        *(f"| {m} | {len(v)} | {sum(v) / len(v):.1%} |" for m, v in sorted(by_model.items(), key=lambda x: -len(x[1]))),
+        "",
+    ]
+    kept, after_rows, missing = [], [], 0
+    for r in rows:
+        if r["served_model"] in models and not was_escalated(r):
+            f = fixed.get(r["id"])
+            if f is None:
+                missing += 1  # left out of both columns, so they stay paired
+                continue
+            kept.append(r)
+            esc_trace = [*(r.get("trace") or []), "cascade:replayed:confidence=0.00", "cascade:strong:confidence=1.00"]
+            after_rows.append({**r, "correct": f["correct"], "cost": r["cost"] + f["cost"], "trace": esc_trace,
+                               "latency_ms": r["latency_ms"] + f["latency_ms"]})
+        else:
+            kept.append(r)
+            after_rows.append(r)
+    before, after = summarize(kept), summarize(after_rows)
+    lines += [
+        f"Replay: escalate answers served by {', '.join(models)} (strong answers from the fixed rows):",
+        "",
+        "| Metric | As recorded | Escalating them | Change |",
+        "|---|---|---|---|",
+        "| Accuracy " + _pts(before, after, "accuracy", ".1%"),
+        "| Escalated to the next step " + _pts(before, after, "escalated"),
+        "| Shadow cost / 1k req " + _rel(before, after, "cost_per_1k", ".4f", pre="$"),
+        "| p95 latency " + _rel(before, after, "p95", ".0f", post=" ms"),
+    ]
+    if missing:
+        lines += ["", (f"{missing} examples had no fixed row to take the strong answer from and were left out of "
+                       "both columns. Run the fixed policy on those examples to include them.")]
+    return "\n".join(lines)
+
+
 def report(cache: dict, policies: list[str]) -> str:
     lines = [
         "| Policy | n | Accuracy | 95% CI | Shadow cost / 1k req | p50 latency | p95 latency | Escalated | Models used |",
@@ -352,6 +427,15 @@ def report(cache: dict, policies: list[str]) -> str:
             first = sum(first_step_truncated(r) for r in rows)
             if first:
                 notes.append(f"- cascade: the first step's answer was cut off on {first} of {len(rows)} examples")
+        fell = [r for r in rows if fallback_reasons(r)]
+        if fell:
+            reasons: dict[str, int] = {}
+            for r in fell:
+                for reason in dict.fromkeys(fallback_reasons(r)):
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            top = sorted(reasons.items(), key=lambda x: -x[1])[:3]
+            notes.append(f"- {policy}: on {len(fell)} of {len(rows)} examples a model was skipped or failed. "
+                         "Most common: " + "; ".join(f"{why} ({c}x)" for why, c in top))
         rt = [r["reasoning_tokens"] for r in rows if isinstance(r.get("reasoning_tokens"), int)]
         if rt:
             notes.append(f"- {policy}: final answers used {statistics.median(rt):.0f} reasoning tokens (median), "
@@ -376,6 +460,10 @@ def main() -> None:
     ap.add_argument("--sweep", action="store_true", help="replay the cascade at other thresholds (offline)")
     ap.add_argument("--refresh", nargs="*", default=[], metavar="POLICY",
                     help="re-send examples already cached for these policies (e.g. to record confidences)")
+    ap.add_argument("--redo-fallbacks", nargs="*", default=[], metavar="POLICY",
+                    help="re-send cached examples of these policies on which a model was skipped or failed "
+                         "(e.g. Groq out of quota), so a quota-starved run can be repaired; the new row replaces "
+                         "the old one")
     ap.add_argument("--max-tokens", type=int, default=40)
     ap.add_argument("--low-priority", action="store_true",
                     help="send x-priority: low, so the run leaves each provider's reserved quota (QUOTA_RESERVE) free")
@@ -384,6 +472,8 @@ def main() -> None:
                          "default: what the gateway's config says. Use its own --cache file.")
     ap.add_argument("--sweep-tokens", action="store_true",
                     help="replay cascade.escalate_above_tokens at several N (offline, no requests)")
+    ap.add_argument("--replay-escalate", nargs="+", default=None, metavar="MODEL",
+                    help="replay escalating cascade answers served by these models, e.g. local-small (offline)")
     ap.add_argument("--fixed-from", default=None, metavar="CACHE.jsonl",
                     help="for --sweep-tokens: take the strong model's answers from this file's fixed rows "
                          "(default: the --cache file). The budget doesn't change the strong model's answers.")
@@ -406,6 +496,11 @@ def main() -> None:
         print(sweep(cache, [round(0.5 + 0.05 * i, 2) for i in range(11)]))
         return
 
+    if args.replay_escalate:
+        fixed_rows = load_cache(Path(args.fixed_from)) if args.fixed_from else cache
+        print(replay_escalate(cache, fixed_rows, args.replay_escalate))
+        return
+
     if args.sweep_tokens:
         fixed_rows = load_cache(Path(args.fixed_from)) if args.fixed_from else cache
         print(sweep_tokens(cache, fixed_rows, [20, 25, 30, 35, 40, 50, 60, 80, 100, 150]))
@@ -423,7 +518,8 @@ def main() -> None:
                 sent = 0
                 for ex in examples:
                     cached = cache.get((policy, ex["id"]))
-                    if cached and not (policy in args.refresh and "trace" not in cached):
+                    redo = policy in args.redo_fallbacks and bool(fallback_reasons(cached or {}))
+                    if cached and not redo and not (policy in args.refresh and "trace" not in cached):
                         continue
                     if args.limit is not None and sent >= args.limit:
                         break

@@ -56,3 +56,28 @@ class ConcurrencyLimit:
     def release(self, lease: int | None) -> None:
         if lease is not None and self._held.pop(lease, None) is not None:
             self._freed.set()
+
+
+class RetryBudget:
+    """Retries allowed as a share of first attempts, per provider (Envoy and Finagle call this a retry budget).
+
+    Each first attempt adds `ratio` to a balance and each retry spends 1, so over time retries stay under
+    that share of traffic. When a provider fails half its calls, retrying each one two more times nearly
+    doubles the load on it (and the free-tier quota it burns) for little gain; past the budget, a failed
+    call goes straight to the next model in its chain. The balance starts full, up to `burst`, so a quiet
+    gateway still retries the odd failure.
+    """
+
+    def __init__(self, ratio: float, burst: float = 10.0):
+        self.ratio = ratio
+        self.burst = burst
+        self.balance = burst
+
+    def on_first_attempt(self) -> None:
+        self.balance = min(self.burst, self.balance + self.ratio)
+
+    def try_spend(self) -> bool:
+        if self.balance >= 1:
+            self.balance -= 1
+            return True
+        return False

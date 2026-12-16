@@ -34,6 +34,7 @@ UPSTREAM_ERRORS = Counter("gateway_upstream_errors_total", "Failed upstream call
 TOKENS = Counter("gateway_tokens_total", "Tokens processed", ["model", "direction"])
 SHADOW_COST = Counter("gateway_shadow_cost_usd_total", "What requests would have cost at paid prices", ["model"])
 PROVIDER_BUSY = Counter("gateway_provider_busy_total", "Requests sent past a provider whose concurrency limit was full", ["provider"])
+RETRY_BUDGET_EXHAUSTED = Counter("gateway_retry_budget_exhausted_total", "Failed calls not retried because the provider's retry budget was spent", ["provider"])
 CACHE = Counter("gateway_cache_total", "Response cache lookups", ["result"])
 FALLBACKS = Counter("gateway_fallbacks_total", "Requests served by a model other than the first choice", ["from_model", "to_model"])
 ESCALATIONS = Counter("gateway_cascade_escalations_total", "Cascade policy escalations", ["from_model", "to_model"])

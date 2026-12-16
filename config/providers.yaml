@@ -158,6 +158,10 @@ routing:
 reliability:
   retries: 2
   backoff_base_s: 0.25
+  # Retries per provider are kept under this share of its first attempts (a retry budget), so a provider
+  # failing half its calls isn't sent nearly twice the traffic; past it, a failed call goes straight to the
+  # next model. Below about 15% errors it changes nothing. Empty = retry every retryable failure.
+  retry_budget: ${RETRY_BUDGET:-0.2}
   # The most a whole request may take, across retries, fallbacks and cascade steps. Each upstream call's
   # timeout is cut to the time left. A client can ask for less (or more) with x-request-timeout: <seconds>.
   deadline_s: ${GATEWAY_DEADLINE_S:-90}

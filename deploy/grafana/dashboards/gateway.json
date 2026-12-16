@@ -390,6 +390,12 @@
           "legendFormat": "{{provider}} busy",
           "refId": "B",
           "exemplar": false
+        },
+        {
+          "expr": "sum by (provider) (increase(gateway_retry_budget_exhausted_total[5m]))",
+          "legendFormat": "{{provider}} retry budget spent",
+          "refId": "C",
+          "exemplar": false
         }
       ]
     },

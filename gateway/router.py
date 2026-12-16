@@ -29,7 +29,7 @@ from . import metrics
 from .breaker import State
 from .cache import ResponseCache
 from .config import ModelConfig, Settings
-from .limiter import ConcurrencyLimit
+from .limiter import ConcurrencyLimit, RetryBudget
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
 from .state import LocalState
@@ -180,6 +180,9 @@ class Router:
         self._hedge_ms: dict[str, tuple[int, float | None]] = {}  # model -> (samples seen, cached delay)
         self._seen: dict[str, int] = {}
         self._inflight: dict[str, asyncio.Future] = {}  # coalescing key -> the leader's result (or None)
+        rb = settings.reliability.get("retry_budget")
+        ratio = float(rb) if rb not in (None, "") else None
+        self.retry_budgets = {name: RetryBudget(ratio) for name in settings.providers} if ratio is not None else {}
         self.retries = int(settings.reliability.get("retries", 2))
         self.backoff = float(settings.reliability.get("backoff_base_s", 0.25))
 
@@ -590,6 +593,8 @@ class Router:
                         await breaker.release()  # free a half-open probe slot we won't use
                         break
                     attempts += 1
+                    if attempt == 0 and (rb := self.retry_budgets.get(provider.name)) is not None:
+                        rb.on_first_attempt()
                     t0 = time.perf_counter()
                     try:
                         if stream:
@@ -633,6 +638,10 @@ class Router:
                         metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
                         if not e.retryable or state is not State.CLOSED or attempt == self.retries:
                             break  # out of retries: go straight to the next model, don't wait a backoff first
+                        if (rb := self.retry_budgets.get(provider.name)) is not None and not rb.try_spend():
+                            metrics.RETRY_BUDGET_EXHAUSTED.labels(provider.name).inc()
+                            errors.append(f"{name}: retry budget spent, not retried")
+                            break
                         wait = self.backoff * (2**attempt)
                         if (left := self._left(payload)) is not None and wait >= left:
                             break  # no time to wait and retry here; the next model may still answer in time

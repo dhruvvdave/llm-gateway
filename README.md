@@ -46,6 +46,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Request log group commit | rows/s written, 50 concurrent writers | 3,361 | 48,011 | [Request log](#request-log-writes) |
 | Context windows | long prompts sent to the 4k local model and cut off silently, of 1,000 | 114 | 0 | [Context windows](#context-windows) |
 | Request log retention (14 days) | log file after 90 days at 10k requests/day | 96.5 MB | 16.1 MB | [Request log](#request-log-writes) |
+| Retry budget 20% | calls to a provider failing 50% of the time, per request | 1.67 | 1.19 (p95 2.42 → 1.61 s) | [Retry budget](#retry-budget) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -480,6 +481,25 @@ real time with timeouts scaled down 20x, scaled back here):
 The provider timeout is now also enforced on the whole call, not just on each read, so a provider that
 trickles bytes can't outlast it.
 
+### Retry budget
+
+Each failed call can be retried twice, which is right for the odd blip and wrong when a provider fails half
+its calls: every request then sends it nearly twice the traffic and waits out backoffs. `retry_budget`
+(`RETRY_BUDGET`, 0.2) keeps each provider's retries under 20% of its first attempts, with a starting allowance
+of 10 so a quiet gateway still retries; past it, a failed call goes straight to the next model. 2,000 requests
+for `strong`, 20 at a time, its fallback healthy (`python loadtest/retry_budget.py`):
+
+| Gemini failing | Retries | Calls to Gemini per request | p95 latency | Served by `strong` / fallback |
+|---|---|---|---|---|
+| 50% | unlimited (before) | 1.67 | 2.42 s | 1,698 / 302 |
+| 50% | budget 0.2 | 1.19 | 1.61 s | 1,176 / 824 |
+| 10% | unlimited (before) | 1.11 | 1.07 s | 1,998 / 2 |
+| 10% | budget 0.2 | 1.11 | 1.11 s | 1,997 / 3 |
+
+Every request was served either way. During the bad stretch more of them go to the fallback (`big-open`, the
+same tier), which is the trade: 29% fewer calls into a struggling free tier and a shorter tail. At normal
+error rates nothing changes. Set `RETRY_BUDGET=` (empty) to retry every retryable failure as before.
+
 ## Hedged requests
 
 Free tiers sometimes sit on a request for seconds before answering. With `hedge` set on a model, a call that
@@ -716,7 +736,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 195 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 199 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

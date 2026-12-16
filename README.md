@@ -41,6 +41,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Cached-prompt pricing | shadow cost error, 1,500-token system prompt, `strong` | +294% | 0% | [Prompt caching](#prompt-caching-and-shadow-cost) |
 | Cost cap per request (`x-max-cost-usd`) | requests over a $0.0005 cap, 1,000 mixed-length prompts | 726 | 0 | [Cost caps](#cost-cap-per-request) |
 | Quota reserve 25% (`x-priority: low` for batch) | interactive requests served by Groq in a simulated day | 96 | 191 | [Models and limits](#models-and-limits) |
+| Request coalescing | upstream calls for a 10 s burst of 1,000 requests, 80% repeats, cache on | 367 | 245 | [Coalescing](#coalescing-identical-requests) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -241,6 +242,30 @@ If nothing fits, the answer is 400 `cost_cap_exceeded`. A cache hit costs nothin
 
 The estimate is a worst case, so a request can be sent elsewhere even when the expensive model's actual
 answer would have fit.
+
+### Coalescing identical requests
+
+The response cache only helps once the first answer is back. A burst of the same question (a page that asks
+it for every visitor, a client that retries, a double click) arrives faster than that, and each request used
+to make its own upstream call. Now an identical cacheable request (same model, messages and parameters,
+temperature 0 or unset, cache on, not streamed) that arrives while one is in flight waits for it and gets a
+copy of its answer, marked `cache_hit` with trace `coalesced:<model>` and no cost. If the first request fails
+or is cancelled, the ones waiting make their own attempt instead of sharing its error, and each waits no longer
+than its own deadline. It is per process: with several workers, each makes at most one call per burst, then
+they share through the Redis cache.
+
+1,000 requests over 10 s, 80% drawn from 40 popular prompts and 20% unique, upstream latency 0.8-2.5 s
+(`python loadtest/coalesce.py`):
+
+| | Cache only (before) | Cache + coalescing (after) |
+|---|---|---|
+| Upstream calls | 367 | 245 |
+| Served from cache / coalesced | 633 / 0 | 623 / 132 |
+| Shadow cost | $0.1145 | $0.0764 |
+| p90 latency | 2.07 s | 1.97 s |
+
+The 245 left are about the floor: 200 unique prompts plus one call per popular prompt. With free-tier
+limits of 10-30 requests a minute, 122 fewer calls is also several minutes of quota.
 
 ### Redacting identifiers
 
@@ -619,7 +644,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 170 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 176 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

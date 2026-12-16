@@ -22,7 +22,7 @@ PANELS = [
     ("Shadow cost per 1k requests", "stat", "currencyUSD",
      [("sum(increase(gateway_shadow_cost_usd_total[1h])) / clamp_min(sum(increase(gateway_requests_total{status=\"ok\"}[1h])), 1) * 1000", "per 1k")], 6),
     ("Cache hit ratio", "stat", "percentunit",
-     [('sum(rate(gateway_cache_total{result="hit"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)', "hit ratio")], 6),
+     [('sum(rate(gateway_cache_total{result=~"hit|coalesced"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)', "hit ratio")], 6),
     ("Upstream errors by kind", "timeseries", "short",
      [("sum by (provider, kind) (increase(gateway_upstream_errors_total[1m]))", "{{provider}} {{kind}}")], 12),
     ("Fallbacks, cascade escalations and hedges", "timeseries", "short",

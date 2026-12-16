@@ -252,7 +252,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(gateway_cache_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)",
+          "expr": "sum(rate(gateway_cache_total{result=~\"hit|coalesced\"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)",
           "legendFormat": "hit ratio",
           "refId": "A",
           "exemplar": false

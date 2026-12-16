@@ -20,13 +20,14 @@ import json
 import re
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from opentelemetry.trace import SpanKind
 
 from . import metrics
 from .breaker import State
+from .cache import ResponseCache
 from .config import ModelConfig, Settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
@@ -173,6 +174,7 @@ class Router:
         self._latency: dict[str, deque] = {}  # recent call latencies (ms) of models with automatic hedging
         self._hedge_ms: dict[str, tuple[int, float | None]] = {}  # model -> (samples seen, cached delay)
         self._seen: dict[str, int] = {}
+        self._inflight: dict[str, asyncio.Future] = {}  # coalescing key -> the leader's result (or None)
         self.retries = int(settings.reliability.get("retries", 2))
         self.backoff = float(settings.reliability.get("backoff_base_s", 0.25))
 
@@ -355,7 +357,7 @@ class Router:
         with tracer.start_as_current_span(f"model {model_name}", record_exception=False) as span:
             set_attrs(span, **{"gateway.model": model_name})
             try:
-                res = await self._call_hedged(model_name, payload, est_tokens)
+                res = await self._coalesced(model_name, payload, est_tokens)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -393,6 +395,46 @@ class Router:
         if model.hedge_auto:
             self._latency.setdefault(model.name, deque(maxlen=HEDGE_WINDOW)).append(ms)
             self._seen[model.name] = self._seen.get(model.name, 0) + 1
+
+    def _coalesce_key(self, model_name: str, payload: dict) -> str | None:
+        """Requests that would get the same cached answer, or None when the answer isn't cacheable."""
+        if self.cache is None or not payload.get("_use_cache", True) or payload.get("_stream"):
+            return None
+        params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_deadline")}
+        return ResponseCache.key(f"coalesce:{model_name}", payload["messages"], params)
+
+    async def _coalesced(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        """Identical cacheable requests that arrive while one is in flight wait for it instead of each
+        calling the provider (a user double-clicking, a client retrying, a page fanned out to many users).
+        The cache only helps once the first answer is back; this covers the seconds before that.
+        Per process: other workers still make their own call, then share through the cache."""
+        key = self._coalesce_key(model_name, payload)
+        if key is None:
+            return await self._call_hedged(model_name, payload, est_tokens)
+        if (leader := self._inflight.get(key)) is not None:
+            left = self._left(payload)
+            try:
+                shared = await asyncio.wait_for(asyncio.shield(leader), left)
+            except TimeoutError:
+                raise NoRouteError(f"deadline exceeded waiting for an identical request to {model_name!r}",
+                                   ["coalesced: deadline exceeded"], deadline=True) from None
+            if shared is not None:
+                metrics.CACHE.labels("coalesced").inc()
+                return replace(shared, attempts=0, cache_hit=True, shadow_cost_usd=0.0, cached_tokens=0,
+                               trace=[f"coalesced:{shared.served_model}"], stream=None)
+            # The leader failed: try for ourselves rather than share its error, which may have been its own
+            # (its deadline, its cost cap). Concurrent failures then don't wait on each other.
+            return await self._call_hedged(model_name, payload, est_tokens)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[key] = fut
+        res = None
+        try:
+            res = await self._call_hedged(model_name, payload, est_tokens)
+            return res
+        finally:
+            if self._inflight.get(key) is fut:
+                del self._inflight[key]
+            fut.set_result(res)
 
     async def _call_hedged(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
         """The model's fallback chain; with hedging on, raced against a second call once the first is slow.

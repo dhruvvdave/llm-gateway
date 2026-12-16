@@ -45,6 +45,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Local model concurrency limit | 504s when `local-small` gets 1.5x what the laptop can generate | 95 of 245 | 0 (108 overflowed to Groq) | [Local model](#a-local-model-that-is-already-busy) |
 | Request log group commit | rows/s written, 50 concurrent writers | 3,361 | 48,011 | [Request log](#request-log-writes) |
 | Context windows | long prompts sent to the 4k local model and cut off silently, of 1,000 | 114 | 0 | [Context windows](#context-windows) |
+| Request log retention (14 days) | log file after 90 days at 10k requests/day | 96.5 MB | 16.1 MB | [Request log](#request-log-writes) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -581,6 +582,17 @@ At the gateway's own 432 req/s the old log wasn't the limit on this disk, but it
 request that waited for the disk, and cloud block volumes sync slower than this one. Run it with
 `--dir` on the server's disk to see there.
 
+The log keeps every row unless `GATEWAY_LOG_RETENTION_DAYS` is set; then rows older than that are deleted at
+startup and every hour, 5,000 per transaction so request writes don't wait long. SQLite reuses the freed
+pages, so the file stops growing rather than shrinking. 90 simulated days at 10,000 requests a day
+(`python loadtest/retention.py`):
+
+| | Keep everything (before) | Keep 14 days (after) |
+|---|---|---|
+| Rows at the end | 900,000 | 140,000 |
+| File size | 96.5 MB | 16.1 MB |
+| Longest a delete batch held the log | - | 20 ms |
+
 ## Shared state across processes
 
 One Python process uses one CPU core, so using a second core (or a second machine) means a second gateway
@@ -704,7 +716,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 193 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 196 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

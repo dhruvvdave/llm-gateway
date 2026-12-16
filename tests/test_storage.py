@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from gateway.storage import RequestLog
+from gateway.storage import SCHEMA, RequestLog
 
 ROW = {"policy": "rules", "requested_model": "auto", "status": "ok", "attempts": 1, "cache_hit": 0, "latency_ms": 1.0,
            "prompt_tokens": 1, "completion_tokens": 1, "shadow_cost_usd": 0.0}
@@ -50,3 +50,42 @@ async def test_cancelled_writer_does_not_cancel_the_batch(tmp_path):
         await first
     await asyncio.sleep(0.05)
     assert log.query("SELECT COUNT(*) AS n FROM requests")[0]["n"] == 2
+
+
+async def test_prune_deletes_only_old_rows_in_batches(tmp_path):
+    log = RequestLog(str(tmp_path / "r.db"))
+    await asyncio.gather(*(log.write(**ROW, ts=float(i)) for i in range(120)))
+    assert await log.prune(before=100.0, batch=30) == 100
+    left = log.query("SELECT MIN(ts) AS lo, COUNT(*) AS n FROM requests")[0]
+    assert (left["lo"], left["n"]) == (100.0, 20)
+    assert await log.prune(before=100.0) == 0
+
+
+def test_gateway_prunes_at_startup(monkeypatch, tmp_path):
+    import time
+
+    import httpx
+    from fastapi.testclient import TestClient
+    from test_gateway import ROOT
+
+    from gateway.config import load_settings
+    from gateway.main import create_app
+
+    db = tmp_path / "req.db"
+    old = sqlite3.connect(db)
+    old.executescript(SCHEMA)
+    now = time.time()
+    for ts in (now - 40 * 86400, now - 10 * 86400, now - 60):
+        old.execute("INSERT INTO requests (ts, policy, requested_model, status, attempts, cache_hit, latency_ms,"
+                    " prompt_tokens, completion_tokens, shadow_cost_usd) VALUES (?, 'r', 'auto', 'ok', 1, 0, 1, 1, 1, 0)", (ts,))
+    old.commit()
+    old.close()
+    monkeypatch.setenv("GATEWAY_DB", str(db))
+    monkeypatch.setenv("GATEWAY_LOG_RETENTION_DAYS", "30")
+    settings = load_settings(ROOT / "config/providers.yaml")
+    with TestClient(create_app(settings, transport=httpx.MockTransport(lambda r: httpx.Response(500)))) as client:
+        for _ in range(50):
+            if client.app.state.log.query("SELECT COUNT(*) AS n FROM requests")[0]["n"] == 2:
+                break
+            time.sleep(0.02)
+        assert client.app.state.log.query("SELECT COUNT(*) AS n FROM requests")[0]["n"] == 2

@@ -95,6 +95,7 @@ class Settings:
     reliability: dict[str, Any]
     cache: dict[str, Any]
     db_path: str = "data/requests.db"
+    log_retention_days: float = 0  # delete request-log rows older than this; 0 = keep everything
 
 
 def _opt_int(value: Any) -> int | None:
@@ -184,4 +185,5 @@ def load_settings(path: str | Path | None = None) -> Settings:
         reliability=raw.get("reliability", {}),
         cache=raw.get("cache", {}),
         db_path=os.environ.get("GATEWAY_DB", "data/requests.db"),
+        log_retention_days=float(os.environ.get("GATEWAY_LOG_RETENTION_DAYS") or 0),
     )

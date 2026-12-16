@@ -85,6 +85,24 @@ class RequestLog:
                 marks = ", ".join("?" for _ in cols)
                 self._conn.executemany(f"INSERT INTO requests ({', '.join(cols)}) VALUES ({marks})", values)
 
+    async def prune(self, before: float, batch: int = 5000) -> int:
+        """Delete rows older than a time, a batch per transaction so request writes aren't held up long."""
+        deleted = 0
+        while True:
+            async with self._lock:
+                n = await asyncio.to_thread(self._delete_batch, before, batch)
+            deleted += n
+            if n < batch:
+                return deleted
+
+    def _delete_batch(self, before: float, batch: int) -> int:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE ts < ? ORDER BY id LIMIT ?)",
+                (before, batch),
+            )
+            return cur.rowcount
+
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         self._conn.row_factory = sqlite3.Row
         return list(self._conn.execute(sql, params))

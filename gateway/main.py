@@ -77,6 +77,18 @@ def create_app(
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
     tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
 
+    async def prune_log(request_log, days: float, every_s: float = 3600) -> None:
+        """Keep the request log to the last `days`: at startup, then hourly. Free pages are reused, so the
+        file stops growing instead of shrinking."""
+        while True:
+            try:
+                n = await request_log.prune(time.time() - days * 86400)
+                if n:
+                    log.info("request log: deleted %d rows older than %g days", n, days)
+            except Exception:
+                log.exception("request log prune failed")
+            await asyncio.sleep(every_s)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         from .storage import RequestLog
@@ -85,12 +97,17 @@ def create_app(
         app.state.shared = state
         app.state.router = Router(settings, ProviderClient(client), state)
         app.state.log = RequestLog(settings.db_path)
+        pruner = None
+        if settings.log_retention_days > 0:
+            pruner = asyncio.create_task(prune_log(app.state.log, settings.log_retention_days))
         info = await state.status()
         if info.get("redis_ok") is False:
             log.warning("REDIS_URL is set but Redis isn't answering; using in-process state until it does")
         else:
             log.info("shared state: %s", info["backend"])
         yield
+        if pruner is not None:
+            pruner.cancel()
         await client.aclose()
         await state.close()
         app.state.log.close()

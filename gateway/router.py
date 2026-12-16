@@ -542,6 +542,13 @@ class Router:
                 if cache_key:
                     metrics.CACHE.labels("miss").inc()
 
+            if model.context is not None:
+                need = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
+                if need > model.context:
+                    metrics.CONTEXT_SKIPS.labels(name).inc()
+                    errors.append(f"{name}: prompt (~{est_tokens} tokens) + output doesn't fit its {model.context}-token context window")
+                    continue
+
             if (cap := payload.get("_max_cost")) is not None:
                 out_cap = call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or ASSUMED_MAX_TOKENS
                 worst = shadow_cost(model, est_tokens, out_cap)

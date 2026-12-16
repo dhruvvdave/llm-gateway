@@ -68,6 +68,9 @@ class ModelConfig:
     price_input: float  # USD per 1M tokens
     price_output: float
     price_cached_input: float | None = None  # USD per 1M prompt tokens served from the provider's prompt cache
+    # Tokens the model can take in and write out together. A request whose prompt plus max_tokens can't fit
+    # skips the model (Ollama would cut the prompt off silently; hosted APIs answer 400). None = unknown.
+    context: int | None = None
     params: dict[str, Any] = field(default_factory=dict)  # defaults sent upstream, e.g. reasoning_effort
     # Reasoning models spend hidden "thinking" tokens out of max_tokens before they write the answer. The
     # gateway adds this many tokens to a client's max_tokens for this model, so the client's cap stays a cap
@@ -145,6 +148,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
             tier=int(m.get("tier", 0)),
             price_input=float(m.get("price", {}).get("input", 0)),
             price_output=float(m.get("price", {}).get("output", 0)),
+            context=_opt_int(m.get("context")) or None,  # empty or 0 = unknown
             price_cached_input=(float(m["price"]["cached_input"])
                                 if (m.get("price") or {}).get("cached_input") is not None else None),
             params=m.get("params") or {},

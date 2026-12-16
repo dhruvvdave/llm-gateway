@@ -616,3 +616,28 @@ def test_developer_role_sent_as_system(env):
         {"role": "developer", "content": "Answer in one word."}, {"role": "user", "content": "hi"}]})
     assert r.status_code == 200
     assert [m["role"] for m in sent[0]] == ["system", "user"]
+
+
+def test_long_prompt_skips_small_context_model(env):
+    client, fake, _ = env
+    long = "word " * 4000  # ~5,000 tokens: over local-small's 4k context
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": long}]})
+    assert r.status_code == 200
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "fast"
+    assert all(host != "ollama.local" for host, _ in fake.calls)
+
+
+def test_short_prompt_still_goes_local(env):
+    client, _, _ = env
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.json()["x_gateway"]["served_model"] == "local-small"
+
+
+def test_prompt_too_long_for_every_model_is_400(env):
+    client, _, app = env
+    for m in app.state.router.s.models.values():
+        m.context = 1000
+    r = client.post("/v1/chat/completions", json={"model": "strong", "messages": [{"role": "user", "content": "word " * 2000}]})
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "context_length_exceeded"

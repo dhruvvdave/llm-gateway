@@ -61,12 +61,16 @@ models:
     provider: ollama
     upstream: qwen2.5:1.5b
     tier: 0
+    # Ollama gives a model 4k tokens of context on a machine with under 24 GB of VRAM (a laptop) and cuts
+    # longer prompts off without saying so. Match OLLAMA_CONTEXT_LENGTH if you raised it.
+    context: ${LOCAL_CONTEXT:-4096}
     price: {input: 0.0, output: 0.0}
 
   fast:
     provider: groq
     upstream: openai/gpt-oss-20b
     tier: 1
+    context: 131072
     price: {input: 0.17, cached_input: 0.09, output: 0.36}   # Groq model page, Dec 2026
     # gpt-oss is a reasoning model; keep reasoning short for classification. "low" is the lowest Groq offers.
     params: {reasoning_effort: low}
@@ -80,6 +84,7 @@ models:
     provider: gemini
     upstream: gemini-3.5-flash-lite
     tier: 2
+    context: 1048576
     price: {input: 0.30, cached_input: 0.03, output: 2.50}   # Gemini API pricing page, Dec 2026
     # Gemini Flash "thinks" before answering by default, which is slow and burns output tokens.
     # Low effort is plenty for classification. A request can still override it.
@@ -94,6 +99,7 @@ models:
     provider: groq
     upstream: openai/gpt-oss-120b
     tier: 2
+    context: 131072
     price: {input: 0.15, cached_input: 0.075, output: 0.60}   # cached: Groq's 50% prompt-cache discount
     reasoning_budget: 0   # a reasoning model too; 0 = off, but x-reasoning-budget applies to it
 

@@ -44,6 +44,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Request coalescing | upstream calls for a 10 s burst of 1,000 requests, 80% repeats, cache on | 367 | 245 | [Coalescing](#coalescing-identical-requests) |
 | Local model concurrency limit | 504s when `local-small` gets 1.5x what the laptop can generate | 95 of 245 | 0 (108 overflowed to Groq) | [Local model](#a-local-model-that-is-already-busy) |
 | Request log group commit | rows/s written, 50 concurrent writers | 3,361 | 48,011 | [Request log](#request-log-writes) |
+| Context windows | long prompts sent to the 4k local model and cut off silently, of 1,000 | 114 | 0 | [Context windows](#context-windows) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -229,6 +230,24 @@ in 1-2 s each (it can serve about 1.33/s), deadline 30 s (`python loadtest/local
 
 The overflow costs Groq quota (and shadow dollars), so set the limit to what the laptop really runs in
 parallel, not lower.
+
+### Context windows
+
+A model's `context` is how many tokens it can take in and write out together. A request whose prompt
+estimate plus `max_tokens` (256 if unset) won't fit skips that model and goes down its chain; if no model
+fits, the answer is 400 `context_length_exceeded`. This matters most for the local model: Ollama gives a
+model 4k tokens on a machine with under 24 GB of VRAM and cuts longer prompts off without an error, so the
+model quietly answers a different question. `LOCAL_CONTEXT` (4096) should match `OLLAMA_CONTEXT_LENGTH` if
+you raised it. The prompt estimate is characters / 4, so a prompt right at the edge can land either side.
+
+1,000 requests for `local-small`, prompts log-normal around 1,500 tokens, `max_tokens` 300
+(`python loadtest/context.py`):
+
+| | Context unknown (before) | Context known (after) |
+|---|---|---|
+| Prompts cut off silently by Ollama | 114 | 0 |
+| Served locally / by `fast` | 1,000 / 0 | 886 / 114 |
+| Shadow cost | $0 | $0.1212 |
 
 ### Prompt caching and shadow cost
 
@@ -685,7 +704,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 190 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 193 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

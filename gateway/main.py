@@ -330,6 +330,9 @@ def create_app(
             if max_cost is not None and any("cost cap" in err for err in e.errors):
                 return openai_error(400, f"no model can serve this request within x-max-cost-usd ${max_cost:g}",
                                     "cost_cap_exceeded", e.errors)
+            if e.errors and all("context window" in err for err in e.errors):
+                return openai_error(400, "the prompt is too long for every model that could serve it",
+                                    "context_length_exceeded", e.errors)
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
         if downgraded:

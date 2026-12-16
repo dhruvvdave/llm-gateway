@@ -45,6 +45,7 @@ HEDGES = Counter(
     ["model", "hedge_model", "winner"],
 )
 REDACTIONS = Counter("gateway_redactions_total", "Identifiers masked before a prompt left the gateway", ["kind"])
+CONTEXT_SKIPS = Counter("gateway_context_skips_total", "Models skipped because the prompt plus max_tokens wouldn't fit their context window", ["model"])
 COST_CAP_SKIPS = Counter("gateway_cost_cap_skips_total", "Models skipped because they could cost more than x-max-cost-usd", ["model"])
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")

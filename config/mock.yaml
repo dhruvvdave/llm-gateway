@@ -42,6 +42,7 @@ routing:
       model: mock-small
     - when: {}
       model: mock-large
+  budget_model: mock-small
   cascade:
     # MOCK_CASCADE_FIRST=mock-reasoner tries the reasoning-model mock first instead.
     steps: ["${MOCK_CASCADE_FIRST:-mock-small}", mock-large]

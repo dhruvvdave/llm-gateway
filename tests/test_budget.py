@@ -125,3 +125,29 @@ def test_old_request_log_gets_key_column(tmp_path):
     log = RequestLog(str(db))
     assert log.usage(0)[0]["key_id"] == "open"
     log.close()
+
+
+def test_budget_downgrade(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("GATEWAY_DB", str(tmp_path / "req.db"))
+    strong = (100 * 0.30 + 20 * 2.50) / 1e6
+    app = create_app(load_settings(ROOT / "config/providers.yaml"),
+                     transport=httpx.MockTransport(FakeUpstreams().handler),
+                     auth=AuthConfig(keys=[KEY_A], daily_budget_usd=10 * strong, downgrade_at=0.5),
+                     state=LocalState())
+    h = {"x-api-key": KEY_A, "x-routing-policy": "fixed"}
+    with TestClient(app) as client:
+        got = []
+        for i in range(8):
+            r = ask(client, f"q{i}", headers=h)
+            got.append((r.json()["x_gateway"]["served_model"], r.json()["x_gateway"]["policy"]))
+        explicit = ask(client, "named", model="strong", headers={"x-api-key": KEY_A})
+    assert got[:5] == [("strong", "fixed")] * 5
+    assert got[5:] == [("local-small", "budget")] * 3  # past half the budget: the free local model
+    assert explicit.json()["x_gateway"]["served_model"] == "strong"  # a named model is honoured
+
+
+def test_downgrade_threshold_validated():
+    with pytest.raises(RuntimeError):
+        AuthConfig(daily_budget_usd=1, downgrade_at=1.5).validate()

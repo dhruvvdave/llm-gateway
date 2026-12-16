@@ -133,6 +133,7 @@ def create_app(
                 resp.headers["retry-after"] = str(int(spend.seconds_to_reset()) + 1)
                 return resp
             request.state.budget_left = auth.daily_budget_usd - spent
+            request.state.budget_low = auth.downgrade_at is not None and spent >= auth.downgrade_at * auth.daily_budget_usd
         return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
@@ -273,6 +274,13 @@ def create_app(
         payload = req.model_dump(exclude_none=True)
         payload.pop("stream", None)
         policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
+        downgraded = False
+        if req.model == "auto" and getattr(request.state, "budget_low", False) and settings.routing.get("budget_model"):
+            # This key is near its daily budget: stretch what's left on the cheapest model. An explicit
+            # model name is the client's choice and is left alone.
+            payload["model"] = settings.routing["budget_model"]
+            policy_label, downgraded = "budget", True
+            metrics.BUDGET_DOWNGRADES.inc()
         redaction = Redaction()
         if redact:
             payload["messages"], redaction = redact_messages(payload["messages"])
@@ -301,6 +309,9 @@ def create_app(
                 return openai_error(504, str(e), "timeout", e.errors)
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
+        if downgraded:
+            res.policy, res.requested_model = "budget", "auto"
+            res.trace = [*res.trace, f"budget_low:{settings.routing['budget_model']}"]
         headers = {"x-gateway-model": res.served_model, "x-gateway-policy": res.policy}
         if (left := getattr(request.state, "budget_left", None)) is not None:
             # What was left before this request; a stream's cost is only known at its end.

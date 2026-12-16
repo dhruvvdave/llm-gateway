@@ -34,6 +34,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Daily token limit tracked | 429s from Groq in a simulated day past its 200K tokens | 1,202 | 0 | [Models and limits](#models-and-limits) |
 | Hedged requests (mock, 2% of calls stall 3 s) | p99 latency, hedge after 650 ms | 3,220 ms | 1,025 ms (+7.7% calls) | [Hedged requests](#hedged-requests) |
 | Per-key daily budget | shadow $ one key spent in 1,000 requests, $0.01 budget | $0.0803 | $0.0116 | [Daily budgets](#daily-budgets-per-key) |
+| Budget downgrade at 80% | requests served within that $0.01 | 144 | 308 | [Daily budgets](#daily-budgets-per-key) |
 | Request deadline (90 s default) | worst case when every provider hangs | 180 s | 90 s | [Deadlines](#request-deadlines) |
 | Automatic hedge delay | extra calls after the provider slows 2x, fixed 650 ms vs auto | 44.0% | 6.3% | [Hedged requests](#automatic-hedge-delay) |
 | Redaction (`GATEWAY_REDACT`) | card numbers, emails, phones, SIN/SSN, IBANs reaching the provider | 100% | 0% of 6,000 synthetic (8 µs/msg) | [Redaction](#redacting-identifiers) |
@@ -138,17 +139,23 @@ The rate limit caps how often a key can ask; the budget caps how much it can spe
 request to `strong` costs as much as ten to `fast`. A demo key with a $0.05 budget can be used all day without
 draining the free tiers behind it.
 
+`GATEWAY_KEY_BUDGET_DOWNGRADE_AT=0.8` makes the budget soft first: once a key has spent 80%, its `model="auto"`
+requests go to `routing.budget_model` (the free local model in the real config) instead of the usual policy,
+so the rest of the budget lasts much longer. A request that names a model is left alone.
+
 A request is let in while the key is under budget and charged when it finishes, so the requests already
-running when the budget runs out still finish. One key, 1,000 requests to the mock's large model, 20 at a time
-(`python loadtest/budget.py`):
+running when the budget runs out still finish. One key, 1,000 `auto` requests on the fixed policy (the mock's
+large model), 20 at a time (`python loadtest/budget.py`):
 
-| Budget | Requests served | Refused | Shadow $ spent by the key |
-|---|---|---|---|
-| none (before) | 1,000 | 0 | $0.0803 |
-| $0.01 | 144 | 856 | $0.0116 (+15.6%) |
+| Budget | Requests served | On the budget model | Refused | Shadow $ spent by the key |
+|---|---|---|---|---|
+| none (before) | 1,000 | 0 | 0 | $0.0803 |
+| $0.01 | 144 | 0 | 856 | $0.0116 (+15.6%) |
+| $0.01, downgrade at 80% | 308 | 189 | 692 | $0.0100 (+0.5%) |
 
-The overshoot is the 20 requests that were already running, so it is at most one request's cost times the
-key's concurrency.
+The overshoot is the requests already running when the budget ran out, so it is at most one request's cost
+times the key's concurrency; with the downgrade, those last requests are cheap ones and it nearly vanishes.
+The downgrade doubled the requests the same $0.01 served.
 
 `GET /admin/usage?hours=24` shows each key's requests, errors, cache hits, tokens and shadow cost over that
 window and, with budgets on, what it has spent today and has left. Keys appear by their hash label (`key-1a2b3c4d`,
@@ -557,7 +564,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 159 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 161 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

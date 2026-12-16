@@ -12,6 +12,10 @@
                             key over budget gets 429 until 00:00 UTC. Without keys, every client shares
                             one budget. Checked before a request and charged after it, so the last
                             request of the day can overshoot by its own cost.
+    GATEWAY_KEY_BUDGET_DOWNGRADE_AT
+                            fraction of the budget (e.g. 0.8) after which a key's model="auto" requests
+                            go to routing.budget_model (the cheapest tier) instead of the usual policy,
+                            so the budget stretches over more requests before it runs out. Empty = off.
 
 /v1/* and /admin/* need a key. /health, /metrics and the UI's static files don't: the UI asks for the
 key itself, and /metrics is for Prometheus on the private network (the production proxy blocks it).
@@ -37,14 +41,16 @@ class AuthConfig:
     rate_limit_rpm: int = 0
     require: bool = False
     daily_budget_usd: float = 0.0
+    downgrade_at: float | None = None  # fraction of the daily budget
 
     @classmethod
     def from_env(cls) -> AuthConfig:
         keys = [k.strip() for k in os.environ.get("GATEWAY_API_KEYS", "").split(",") if k.strip()]
         rpm = int(os.environ.get("GATEWAY_RATE_LIMIT_RPM", "0") or 0)
         budget = float(os.environ.get("GATEWAY_KEY_DAILY_BUDGET_USD", "0") or 0)
+        downgrade = os.environ.get("GATEWAY_KEY_BUDGET_DOWNGRADE_AT", "").strip()
         return cls(keys=keys, rate_limit_rpm=rpm, require=_truthy(os.environ.get("GATEWAY_REQUIRE_AUTH")),
-                   daily_budget_usd=budget)
+                   daily_budget_usd=budget, downgrade_at=float(downgrade) if downgrade else None)
 
     def validate(self) -> None:
         if self.require and not self.keys:
@@ -54,6 +60,8 @@ class AuthConfig:
             raise RuntimeError("every key in GATEWAY_API_KEYS must be at least 16 characters")
         if self.daily_budget_usd < 0:
             raise RuntimeError("GATEWAY_KEY_DAILY_BUDGET_USD must be 0 (off) or more")
+        if self.downgrade_at is not None and not 0 < self.downgrade_at < 1:
+            raise RuntimeError("GATEWAY_KEY_BUDGET_DOWNGRADE_AT must be a fraction between 0 and 1")
 
     @property
     def enabled(self) -> bool:

@@ -48,6 +48,9 @@ QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")
 DEADLINE_EXCEEDED = Counter("gateway_deadline_exceeded_total", "Requests that ran out of time (answered 504)")
+BUDGET_DOWNGRADES = Counter(
+    "gateway_budget_downgrades_total", "Auto requests sent to the budget model because the key was near its budget"
+)
 CLIENT_OVER_BUDGET = Counter("gateway_client_over_budget_total", "Requests refused by the per-key daily budget")
 STATE_FALLBACKS = Counter(
     "gateway_state_fallbacks_total", "Redis calls that failed, so in-process state was used instead"

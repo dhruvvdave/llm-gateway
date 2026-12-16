@@ -130,6 +130,8 @@ routing:
       model: local-small
     - when: {}
       model: strong
+  # A key past GATEWAY_KEY_BUDGET_DOWNGRADE_AT of its daily budget has its model="auto" requests sent here.
+  budget_model: local-small
   cascade:
     # Try cheap first; escalate if the answer looks unsure.
     steps: [fast, strong]

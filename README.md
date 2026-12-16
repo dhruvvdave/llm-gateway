@@ -48,6 +48,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Request log retention (14 days) | log file after 90 days at 10k requests/day | 96.5 MB | 16.1 MB | [Request log](#request-log-writes) |
 | Retry budget 20% | calls to a provider failing 50% of the time, per request | 1.67 | 1.19 (p95 2.42 → 1.61 s) | [Retry budget](#retry-budget) |
 | Stale-if-error cache (1 day) | 503s during two 30-min outages of every provider | 214 of 360 | 115 | [Stale answers](#stale-answers-during-an-outage) |
+| Request body limit (4 MiB) | one 50 MB request: gateway time / peak extra memory | 2.4 s / 201 MB | 0.13 s / 1 MB | [Access keys](#access-keys-and-public-deploy) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -139,6 +140,11 @@ can't drain the free tiers behind the gateway. `/health`, `/metrics` and the UI'
 the gateway refusing to start without keys, `/metrics` blocked from outside, Grafana and Prometheus on
 localhost only (with a password). [`deploy/ORACLE.md`](deploy/ORACLE.md) walks through putting it on Oracle
 Cloud's free tier step by step, including a 1 GB fallback without the local model or Grafana.
+
+Request bodies over `GATEWAY_MAX_BODY_BYTES` (4 MiB; 0 = no limit) get 413 before they are read; a chunked
+body is cut off at the limit as it arrives. Caddy enforces the same limit in front. Before, one 50 MB request
+(`python loadtest/body_limit.py`) took 2.4 s of the gateway's single event loop and 201 MB of extra memory
+on its way to failing; now it costs 0.13 s and 1 MB.
 
 ### Daily budgets per key
 
@@ -759,7 +765,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 204 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 206 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

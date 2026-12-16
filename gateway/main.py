@@ -37,6 +37,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, _truthy, key_from_headers
+from .bodylimit import BodyLimit
 from .config import Settings, load_settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, cached_tokens, usage_tokens
@@ -57,6 +58,12 @@ def openai_error(status: int, message: str, type_: str, details: list[str] | Non
     if details:
         body["error"]["details"] = details
     return JSONResponse(status_code=status, content=body)
+
+
+def body_limit() -> int:
+    """GATEWAY_MAX_BODY_BYTES: unset or empty = 4 MiB, 0 = no limit."""
+    raw = os.environ.get("GATEWAY_MAX_BODY_BYTES", "").strip()
+    return 4 * 1024 * 1024 if raw == "" else int(raw)
 
 
 def create_app(
@@ -162,6 +169,8 @@ def create_app(
         return openai_error(400, "invalid request body", "invalid_request_error", details)
 
     app.mount("/ui", StaticFiles(directory=UI_DIR, html=True), name="ui")
+    # Outermost, so an oversized body is refused before anything reads it.
+    app.add_middleware(BodyLimit, max_bytes=body_limit())
 
     @app.get("/", include_in_schema=False)
     async def index():

@@ -641,3 +641,25 @@ def test_prompt_too_long_for_every_model_is_400(env):
     r = client.post("/v1/chat/completions", json={"model": "strong", "messages": [{"role": "user", "content": "word " * 2000}]})
     assert r.status_code == 400
     assert r.json()["error"]["type"] == "context_length_exceeded"
+
+
+def test_oversized_body_refused_before_parsing(env, monkeypatch):
+    client, fake, _ = env
+    big = {"model": "strong", "messages": [{"role": "user", "content": "x" * (5 * 1024 * 1024)}]}
+    r = client.post("/v1/chat/completions", json=big)
+    assert r.status_code == 413 and r.json()["error"]["type"] == "request_too_large"
+    assert fake.calls == []
+
+
+def test_oversized_chunked_body_refused(env):
+    client, fake, _ = env
+
+    def chunks():
+        yield b'{"model": "strong", "messages": [{"role": "user", "content": "'
+        for _ in range(80):
+            yield b"x" * 65536
+        yield b'"}]}'
+
+    r = client.post("/v1/chat/completions", content=chunks(), headers={"content-type": "application/json"})
+    assert r.status_code == 413
+    assert fake.calls == []

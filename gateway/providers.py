@@ -41,6 +41,7 @@ class UpstreamResult:
     body: dict[str, Any]
     prompt_tokens: int
     completion_tokens: int
+    cached_tokens: int = 0  # prompt tokens the provider served from its prompt cache (cheaper)
 
 
 class ProviderClient:
@@ -122,7 +123,18 @@ class ProviderClient:
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise ProviderError(provider.name, f"malformed response: {resp.text[:200]}", kind="bad_response") from e
         prompt, completion = usage_tokens(data.get("usage"))
-        return UpstreamResult(body=data, prompt_tokens=prompt, completion_tokens=completion)
+        return UpstreamResult(body=data, prompt_tokens=prompt, completion_tokens=completion,
+                              cached_tokens=cached_tokens(data.get("usage")))
+
+
+def cached_tokens(usage: dict | None) -> int:
+    """Prompt tokens served from the provider's prompt cache (OpenAI's prompt_tokens_details.cached_tokens,
+    which Groq and Gemini's OpenAI-compatible API also report). 0 if the provider doesn't say."""
+    details = (usage or {}).get("prompt_tokens_details") or {}
+    try:
+        return int(details.get("cached_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def usage_tokens(usage: dict | None) -> tuple[int, int]:

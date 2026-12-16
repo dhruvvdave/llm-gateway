@@ -70,6 +70,7 @@ class RouteResult:
     ttft_ms: float | None = None  # time to first token, streamed requests only
     stream: Any = None  # an open upstream httpx.Response when the request is streamed; the caller reads it
     quota_reserved: int = 0  # tokens counted against the quota when a stream opened, corrected at its end
+    cached_tokens: int = 0  # prompt tokens served from the provider's prompt cache
 
 
 def prompt_text(messages: list[dict]) -> str:
@@ -622,6 +623,7 @@ class Router:
             body=r.body, policy="", requested_model="", served_model=model.name, provider=provider,
             attempts=attempts, cache_hit=False, prompt_tokens=r.prompt_tokens,
             completion_tokens=r.completion_tokens,
-            shadow_cost_usd=shadow_cost(model, r.prompt_tokens, r.completion_tokens),
+            shadow_cost_usd=shadow_cost(model, r.prompt_tokens, r.completion_tokens, r.cached_tokens),
+            cached_tokens=r.cached_tokens,
             trace=[*trace, f"served:{model.name}"],
         )

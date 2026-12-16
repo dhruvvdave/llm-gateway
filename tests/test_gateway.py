@@ -546,3 +546,22 @@ def test_streaming_applies_reasoning_budget(env):
     r = ask(client, model="fast", stream=True, max_tokens=40, headers={"x-reasoning-budget": "200"})
     assert sent[0]["max_tokens"] == 240 and sent[0]["stream"] is True
     assert "reasoning_budget:fast=+200" in stream_events(r)[-1]["x_gateway"]["trace"]
+
+
+def test_cached_prompt_tokens_are_charged_at_the_cached_price(env):
+    client, fake, _ = env
+    body = completion("ok", prompt_tokens=1000, completion_tokens=20)
+    body["usage"]["prompt_tokens_details"] = {"cached_tokens": 896}
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=body))
+    gw = ask(client, "q", model="fast").json()["x_gateway"]
+    assert gw["shadow_cost_usd"] == pytest.approx((104 * 0.17 + 896 * 0.09 + 20 * 0.36) / 1e6)
+
+
+def test_streamed_cached_tokens_are_charged_at_the_cached_price(env):
+    client, fake, _ = env
+    usage = {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020,
+             "prompt_tokens_details": {"cached_tokens": 896}}
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["o", "k"], usage), headers={"content-type": "text/event-stream"}))
+    events = stream_events(ask(client, "q", model="fast", stream=True))
+    assert events[-1]["x_gateway"]["shadow_cost_usd"] == pytest.approx((104 * 0.17 + 896 * 0.09 + 20 * 0.36) / 1e6)

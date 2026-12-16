@@ -38,6 +38,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Request deadline (90 s default) | worst case when every provider hangs | 180 s | 90 s | [Deadlines](#request-deadlines) |
 | Automatic hedge delay | extra calls after the provider slows 2x, fixed 650 ms vs auto | 44.0% | 6.3% | [Hedged requests](#automatic-hedge-delay) |
 | Redaction (`GATEWAY_REDACT`) | card numbers, emails, phones, SIN/SSN, IBANs reaching the provider | 100% | 0% of 6,000 synthetic (8 µs/msg) | [Redaction](#redacting-identifiers) |
+| Cached-prompt pricing | shadow cost error, 1,500-token system prompt, `strong` | +294% | 0% | [Prompt caching](#prompt-caching-and-shadow-cost) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -52,7 +53,7 @@ helps accuracy.
 | Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes, optional hedged requests against slow calls. |
 | Quota-aware routing | Tracks each provider's requests per minute and per day and tokens per minute and per day in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
 | Reasoning budget | Reasoning models (gpt-oss) think out of `max_tokens`. `reasoning_budget` on a model adds room on top of the client's cap for that model only; `x-reasoning-budget: N` overrides it per request. Off by default. |
-| Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
+| Cost | Shadow cost per request from `config/providers.yaml` prices, with prompt tokens the provider served from its prompt cache at the cached price. A cascade is charged for every step it ran. |
 | Cache | LRU + TTL cache for deterministic requests (temperature 0 or unset). `x-cache: bypass` skips it. |
 | Shared state | With `REDIS_URL` set, per-key rate limits, provider quotas, circuit breakers and the cache live in Redis, so several gateway processes or replicas enforce one limit instead of one each. Without it, they stay in memory. If Redis goes away, the gateway keeps serving on in-memory state and reconnects by itself. |
 | Observability | Prometheus metrics and a provisioned Grafana dashboard: throughput, error rate, p50/p95/p99, time to first token, shadow cost, cache hit ratio, fallbacks, escalations, breaker state, quota skips. With tracing on, latency and time-to-first-token points link to their traces. |
@@ -186,6 +187,26 @@ running total, in memory and in Redis alike, so a check costs the same however m
 (Redis acquire p50 0.93 ms with or without `tpd`).
 
 Use only synthetic data. Some free tiers may train on prompts.
+
+### Prompt caching and shadow cost
+
+Providers cache a repeated prompt prefix and bill it cheaper: Groq at about half price on gpt-oss, Gemini at a
+tenth. They say how much was cached in `usage.prompt_tokens_details.cached_tokens`, and the gateway now prices
+that part at the model's `price.cached_input` (left out = full price), streamed or not. Cached tokens are
+counted on `gateway_tokens_total{direction="cached_input"}`.
+
+An app that sends the same 1,500-token system prompt with every request, against a fake upstream that reports
+cache hits the way the providers do (`python loadtest/cached_pricing.py`, 1,000 requests):
+
+| Model | Provider would bill / 1k req | Shadow cost before | Shadow cost after |
+|---|---|---|---|
+| fast (gpt-oss-20b) | $0.1548 | $0.2673 (+73%) | $0.1548 (0%) |
+| strong (Gemini flash-lite) | $0.1292 | $0.5090 (+294%) | $0.1292 (0%) |
+
+Before, shadow cost overstated `strong` nearly four times, and ranked it the more expensive model when, with a
+long cached prompt, it is the cheaper one: Gemini's 90% cache discount outweighs its higher list price. The
+eval's prompts are too short to be cached (providers cache only prefixes of 128-1,024+ tokens), so its numbers
+don't change.
 
 ### Redacting identifiers
 
@@ -564,7 +585,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 161 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 164 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -580,7 +601,8 @@ config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
 loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across
                  processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency),
-                 budget.py (per-key budget under load), deadline.py (worst case with hung providers)
+                 budget.py (per-key budget under load), deadline.py (worst case with hung providers),
+                 cached_pricing.py (shadow cost with cached prompts)
 deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```

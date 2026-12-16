@@ -37,7 +37,7 @@ from . import metrics
 from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, _truthy, key_from_headers
 from .config import Settings, load_settings
 from .pricing import estimate_tokens, shadow_cost
-from .providers import ProviderClient, usage_tokens
+from .providers import ProviderClient, cached_tokens, usage_tokens
 from .redact import Redaction, StreamRestorer, redact_messages, restore_body
 from .router import MAX_REASONING_BUDGET, NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
@@ -225,6 +225,8 @@ def create_app(
                 metrics.TTFT.labels(res.served_model, res.provider).observe(res.ttft_ms / 1000, exemplar=exemplar)
         metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
         metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
+        if res.cached_tokens:
+            metrics.TOKENS.labels(res.served_model, "cached_input").inc(res.cached_tokens)
         metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
         if spend is not None:
             await spend.add(getattr(request.state, "kid", "open"), res.shadow_cost_usd)
@@ -407,10 +409,11 @@ def create_app(
             res.latency_ms = (time.perf_counter() - started) * 1000
             if usage:
                 res.prompt_tokens, res.completion_tokens = usage_tokens(usage)
+                res.cached_tokens = cached_tokens(usage)
             else:  # provider sent no usage: estimate, so shadow cost isn't silently zero
                 res.prompt_tokens = prompt_estimate
                 res.completion_tokens = estimate_tokens("".join(text))
-            res.shadow_cost_usd = shadow_cost(model, res.prompt_tokens, res.completion_tokens)
+            res.shadow_cost_usd = shadow_cost(model, res.prompt_tokens, res.completion_tokens, res.cached_tokens)
             status = "ok" if done and not error else ("cancelled" if client_gone else "error")
             # The client may have gone away; don't await anything it could cancel.
             asyncio.get_running_loop().create_task(

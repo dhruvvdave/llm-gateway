@@ -51,6 +51,8 @@ def make_router(monkeypatch, tmp_path):
         settings = load_settings(ROOT / "config/providers.yaml")
         settings.cache["enabled"] = False
         settings.reliability["backoff_base_s"] = 0
+        for p in settings.providers.values():
+            p.limits = {}  # free-tier quotas would turn later calls into fallbacks
         strong = settings.models["strong"]
         strong.hedge_after_ms, strong.hedge_to = after_ms, hedge_to
         up = SlowUpstreams(behaviour)
@@ -142,3 +144,40 @@ def test_config_hedge_off_when_empty(tmp_path):
     p = tmp_path / "c.yaml"
     p.write_text(raw)
     assert load_settings(p).models["mock-reasoner"].hedge_after_ms is None
+
+
+async def test_auto_hedge_learns_then_hedges_slow_calls(make_router):
+    router, up = make_router({GEMINI: (0.01, 200)}, after_ms=None)
+    strong = router.s.models["strong"]
+    strong.hedge_auto, strong.hedge_quantile = True, 0.9
+    assert router.hedge_delay_ms(strong) is None  # nothing learned yet: no hedging
+    for _ in range(25):
+        await ask(router)
+    assert up.calls == [GEMINI] * 25
+    delay = router.hedge_delay_ms(strong)
+    assert delay is not None and 50 <= delay < 100  # 10 ms calls, floored at 50 ms
+    up.behaviour[GEMINI] = (1.0, 200)  # Gemini slows down
+    res = await ask(router)
+    assert res.served_model == "big-open" and "hedge:strong->big-open:hedge_won" in res.trace
+
+
+async def test_auto_hedge_tracks_a_slower_provider(make_router):
+    router, _ = make_router({GEMINI: (0.0, 200)}, after_ms=None)
+    strong = router.s.models["strong"]
+    strong.hedge_auto, strong.hedge_quantile = True, 0.9
+    for _i in range(256):
+        router._observe(strong, 100.0)
+    assert router.hedge_delay_ms(strong) == 100.0
+    for _i in range(256):  # the provider is now twice as slow; the old samples age out
+        router._observe(strong, 200.0)
+    assert router.hedge_delay_ms(strong) == 200.0
+
+
+def test_config_auto(tmp_path):
+    raw = (ROOT / "config/mock.yaml").read_text().replace(
+        "    reasoning_budget: ${MOCK_REASONING_BUDGET:-0}",
+        "    reasoning_budget: ${MOCK_REASONING_BUDGET:-0}\n    hedge: {after_ms: auto, quantile: 0.9}")
+    p = tmp_path / "c.yaml"
+    p.write_text(raw)
+    m = load_settings(p).models["mock-reasoner"]
+    assert m.hedge_auto and m.hedge_after_ms is None and m.hedge_quantile == 0.9

@@ -19,6 +19,7 @@ import asyncio
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +34,9 @@ from .state import LocalState
 from .tracing import event, fail, set_attrs, tracer
 
 POLICIES = ("fixed", "rules", "cascade")
+HEDGE_WINDOW = 256  # latencies kept per model for automatic hedging
+HEDGE_MIN_SAMPLES = 20  # no automatic hedging until this many
+HEDGE_MIN_MS = 50.0
 MAX_REASONING_BUDGET = 4096
 
 
@@ -164,6 +168,9 @@ class Router:
             name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"), p.limits.get("tpd"))
             for name, p in settings.providers.items()
         }
+        self._latency: dict[str, deque] = {}  # recent call latencies (ms) of models with automatic hedging
+        self._hedge_ms: dict[str, tuple[int, float | None]] = {}  # model -> (samples seen, cached delay)
+        self._seen: dict[str, int] = {}
         self.retries = int(settings.reliability.get("retries", 2))
         self.backoff = float(settings.reliability.get("backoff_base_s", 0.25))
 
@@ -349,6 +356,27 @@ class Router:
             })
             return res
 
+    def hedge_delay_ms(self, model: ModelConfig) -> float | None:
+        """When to hedge a call to `model`: its fixed after_ms, or with `auto` its recent latency at the hedge
+        quantile, once there are enough samples. These samples are kept per process."""
+        if not model.hedge_auto:
+            return model.hedge_after_ms
+        window = self._latency.get(model.name)
+        if not window or len(window) < HEDGE_MIN_SAMPLES:
+            return None
+        seen, cached = self._hedge_ms.get(model.name, (0, None))
+        total = self._seen.get(model.name, 0)
+        if cached is None or total - seen >= 16:  # recompute every 16 samples, not on every request
+            ordered = sorted(window)
+            cached = max(HEDGE_MIN_MS, ordered[min(len(ordered) - 1, int(model.hedge_quantile * len(ordered)))])
+            self._hedge_ms[model.name] = (total, cached)
+        return cached
+
+    def _observe(self, model: ModelConfig, ms: float) -> None:
+        if model.hedge_auto:
+            self._latency.setdefault(model.name, deque(maxlen=HEDGE_WINDOW)).append(ms)
+            self._seen[model.name] = self._seen.get(model.name, 0) + 1
+
     async def _call_hedged(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
         """The model's fallback chain; with hedging on, raced against a second call once the first is slow.
 
@@ -358,15 +386,29 @@ class Router:
         them. Streams aren't hedged: once a stream's first byte has gone to the client there is no switching.
         """
         model = self.s.models.get(model_name)
-        hedge_ms = model.hedge_after_ms if model else None
-        if not hedge_ms or payload.get("_stream"):
+        if model is None or payload.get("_stream") or not (model.hedge_after_ms or model.hedge_auto):
             return await self._call_with_fallback(model_name, payload, est_tokens)
+        hedge_ms = self.hedge_delay_ms(model)
+        started = time.perf_counter()
+
+        def observe(res: RouteResult | None) -> None:
+            # Only the first call's own model counts; a fallback's or cache hit's latency says nothing
+            # about it. A first call cancelled because the hedge won is recorded at the time it was
+            # cancelled: a lower bound, but dropping it would hide exactly the slow calls.
+            if res is None or (res.served_model == model_name and not res.cache_hit):
+                self._observe(model, (time.perf_counter() - started) * 1000)
+
+        if hedge_ms is None:  # auto, still learning this model's latency
+            res = await self._call_with_fallback(model_name, payload, est_tokens)
+            observe(res)
+            return res
         hedge_name = model.hedge_to or model_name
         second: asyncio.Future | None = None
         first = asyncio.ensure_future(self._call_with_fallback(model_name, payload, est_tokens))
         try:
             done, _ = await asyncio.wait({first}, timeout=hedge_ms / 1000)
             if done:
+                observe(first.result())
                 return first.result()
             event("hedge.start", model=model_name, hedge_model=hedge_name, after_ms=hedge_ms)
             second = asyncio.ensure_future(
@@ -384,6 +426,10 @@ class Router:
                     winner = "first" if task is first else "hedge"
                     metrics.HEDGES.labels(model_name, hedge_name, winner).inc()
                     event("hedge.won", winner=winner, served_model=res.served_model)
+                    if task is first:
+                        observe(res)
+                    elif not first.done():
+                        observe(None)
                     if pending:
                         loser.cancel()
                         loser_model = self.s.models[hedge_name if task is first else model_name]

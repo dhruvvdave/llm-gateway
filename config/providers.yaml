@@ -77,8 +77,9 @@ models:
     # Low effort is plenty for classification. A request can still override it.
     params: {reasoning_effort: low}
     # Hedging: if Gemini hasn't answered after N ms, also ask big-open (Groq) and take the first answer.
-    # Off by default: every hedge spends a second free-tier call. Set N near strong's p95 latency (Grafana,
-    # "p95 latency by provider") so about 5% of requests are hedged. See README, "Hedged requests".
+    # Off by default: every hedge spends a second free-tier call. N = auto hedges after Gemini's own recent
+    # p95 latency (about 5% of requests); or set N by hand near strong's p95 (Grafana, "p95 latency by
+    # provider"). See README, "Hedged requests".
     hedge: {after_ms: "${STRONG_HEDGE_AFTER_MS:-}", to: big-open}
 
   big-open:

@@ -68,6 +68,10 @@ class ModelConfig:
     # this model again) and take whichever answers first. Cuts tail latency for extra upstream calls. None = off.
     hedge_after_ms: float | None = None
     hedge_to: str | None = None
+    # after_ms: auto -> hedge after the model's own recent latency at this quantile (measured by the gateway),
+    # so the share of hedged requests stays about 1 - quantile as the provider speeds up or slows down.
+    hedge_auto: bool = False
+    hedge_quantile: float = 0.95
 
 
 @dataclass
@@ -103,6 +107,10 @@ def _opt_ms(value: Any) -> float | None:
     return ms or None
 
 
+def _is_auto(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == "auto"
+
+
 def load_settings(path: str | Path | None = None) -> Settings:
     path = Path(path or os.environ.get("GATEWAY_CONFIG", "config/providers.yaml"))
     raw = _expand(yaml.safe_load(path.read_text()))
@@ -127,14 +135,19 @@ def load_settings(path: str | Path | None = None) -> Settings:
             price_output=float(m.get("price", {}).get("output", 0)),
             params=m.get("params") or {},
             reasoning_budget=_opt_int(m.get("reasoning_budget")),
-            hedge_after_ms=_opt_ms((m.get("hedge") or {}).get("after_ms")),
+            hedge_auto=_is_auto((m.get("hedge") or {}).get("after_ms")),
+            hedge_after_ms=None if _is_auto((m.get("hedge") or {}).get("after_ms"))
+            else _opt_ms((m.get("hedge") or {}).get("after_ms")),
             hedge_to=(m.get("hedge") or {}).get("to") or None,
+            hedge_quantile=float((m.get("hedge") or {}).get("quantile", 0.95)),
         )
         for name, m in raw["models"].items()
     }
     for m in models.values():
         if m.provider not in providers:
             raise ValueError(f"model {m.name!r} uses unknown provider {m.provider!r}")
+        if not 0.5 <= m.hedge_quantile < 1:
+            raise ValueError(f"model {m.name!r}: hedge quantile must be from 0.5 to below 1")
         if m.hedge_to and m.hedge_to not in models:
             raise ValueError(f"model {m.name!r} hedges to unknown model {m.hedge_to!r}")
 

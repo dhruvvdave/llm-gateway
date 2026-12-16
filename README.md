@@ -35,6 +35,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Hedged requests (mock, 2% of calls stall 3 s) | p99 latency, hedge after 650 ms | 3,220 ms | 1,025 ms (+7.7% calls) | [Hedged requests](#hedged-requests) |
 | Per-key daily budget | shadow $ one key spent in 1,000 requests, $0.01 budget | $0.0803 | $0.0116 | [Daily budgets](#daily-budgets-per-key) |
 | Request deadline (90 s default) | worst case when every provider hangs | 180 s | 90 s | [Deadlines](#request-deadlines) |
+| Automatic hedge delay | extra calls after the provider slows 2x, fixed 650 ms vs auto | 44.0% | 6.3% | [Hedged requests](#automatic-hedge-delay) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -347,6 +348,32 @@ stalls, which is what it's for, p99 drops from 3.2 s to about 1 s for under 8% m
 are independent per call, the best case for hedging; a real provider that is slow tends to be slow for everyone
 at once, which is why the real config hedges `strong` (Gemini) to `big-open` (Groq), a different provider.
 
+### Automatic hedge delay
+
+A fixed `after_ms` is tuned for one latency. When the provider gets slower, far more calls cross it and the
+hedge share balloons. `after_ms: auto` (`STRONG_HEDGE_AFTER_MS=auto`) hedges after the model's own recent latency
+at `quantile` (default 0.95), measured by the gateway over its last 256 calls to that model, so roughly 5% of
+requests are hedged whatever the provider is doing. It doesn't hedge until it has 20 samples, never hedges
+sooner than 50 ms, and keeps its samples per process. A first call cancelled because the hedge won is counted
+at the time it was cancelled, so slow calls aren't dropped from the window.
+
+Half the run at the mock's usual 300 ms, then the provider twice as slow, 2% of calls stalling 3 s
+(`python loadtest/hedge.py --drift --stall-rate 0.02`, 2,000 requests per half):
+
+| Hedge | Provider median | p50 | p99 | Extra upstream calls |
+|---|---|---|---|---|
+| off | 300 ms | 312 ms | 3,359 ms | 0% |
+| off | 600 ms | 603 ms | 3,576 ms | 0% |
+| fixed 650 ms | 300 ms | 306 ms | 1,026 ms | 8.1% |
+| fixed 650 ms | 600 ms | 600 ms | 1,580 ms | 44.0% |
+| auto (p95) | 300 ms | 303 ms | 1,136 ms | 5.5% |
+| auto (p95) | 600 ms | 607 ms | 2,260 ms | 6.3% |
+
+Once the provider slowed, the fixed delay hedged 44% of requests, which on a free tier means burning through
+the hedge model's quota. Auto stayed at about 6% and still cut p99 by more than a third. It gives up some p99
+for that (it now waits for the slower p95 before hedging), which is the right trade when the second call
+spends a daily quota.
+
 ## Load testing
 
 ```bash
@@ -494,7 +521,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 124 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 127 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

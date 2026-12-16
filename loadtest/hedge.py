@@ -7,6 +7,7 @@ the router to mock-small with hedging off, then hedged after a few delays. Round
     python loadtest/hedge.py                       # 2000 requests per setting, 50 at a time
     python loadtest/hedge.py --after 400 600 800 -n 4000
     python loadtest/hedge.py --stall-rate 0.02     # 2% of calls stall 3 s, as free tiers sometimes do
+    python loadtest/hedge.py --drift --stall-rate 0.02   # the provider slows down 2x halfway: fixed vs auto
 
 The mock's latencies are independent per request, which is the best case for hedging. A real provider
 that is slow is often slow for everyone for a while, so there a hedge to a *different* provider
@@ -42,14 +43,19 @@ class Counting(httpx.AsyncBaseTransport):
         return await self.inner.handle_async_request(request)
 
 
-async def run(after_ms: float | None, n: int, concurrency: int, model: str) -> dict:
+def make_router(after_ms, model: str, auto: bool = False):
     settings = load_settings(ROOT / "config/mock.yaml")
     settings.cache["enabled"] = False
     m = settings.models[model]
-    m.hedge_after_ms, m.hedge_to = after_ms, None
+    m.hedge_after_ms, m.hedge_to, m.hedge_auto = (None if auto else after_ms), None, auto
     transport = Counting(httpx.ASGITransport(app=mock.app))
     client = httpx.AsyncClient(transport=transport, base_url="http://mock:9000")
-    router = Router(settings, ProviderClient(client), state=LocalState())
+    return Router(settings, ProviderClient(client), state=LocalState()), transport, client
+
+
+async def run(after_ms: float | None, n: int, concurrency: int, model: str, router_parts=None) -> dict:
+    router, transport, client = router_parts or make_router(after_ms, model)
+    calls_before = transport.calls
     sem = asyncio.Semaphore(concurrency)
     latencies: list[float] = []
     hedged = 0
@@ -63,9 +69,31 @@ async def run(after_ms: float | None, n: int, concurrency: int, model: str) -> d
             hedged += any(t.startswith("hedge:") for t in res.trace)
 
     await asyncio.gather(*(one(i) for i in range(n)))
-    await client.aclose()
+    if router_parts is None:
+        await client.aclose()
     q = statistics.quantiles(latencies, n=100)
-    return {"p50": q[49], "p95": q[94], "p99": q[98], "extra_calls": transport.calls / n - 1, "hedged": hedged / n}
+    return {"p50": q[49], "p95": q[94], "p99": q[98], "extra_calls": (transport.calls - calls_before) / n - 1,
+            "hedged": hedged / n}
+
+
+async def drift(args) -> None:
+    """Half the run at the usual latency, then the provider is twice as slow. A fixed delay tuned for the
+    first half hedges far more in the second; `auto` follows the provider."""
+    rows = []
+    for label, after, auto in (("off", None, False), ("fixed 650 ms", 650.0, False), ("auto (p95)", None, True)):
+        parts = make_router(after, args.model, auto)
+        if auto:  # let it learn the starting latency first, as a running gateway would have
+            mock.CONFIG.update(latency_ms=300)
+            await run(None, 300, args.concurrency, args.model, parts)
+        for phase, latency in (("300 ms", 300), ("600 ms", 600)):
+            mock.CONFIG.update(latency_ms=latency)
+            r = await run(after, args.n, args.concurrency, args.model, parts)
+            rows.append((label, phase, r))
+        await parts[2].aclose()
+    print("| Hedge | Provider median | p50 | p99 | Extra upstream calls |")
+    print("|---|---|---|---|---|")
+    for label, phase, r in rows:
+        print(f"| {label} | {phase} | {r['p50']:.0f} ms | {r['p99']:.0f} ms | {r['extra_calls']:.1%} |")
 
 
 async def main() -> None:
@@ -77,9 +105,13 @@ async def main() -> None:
     p.add_argument("--model", default="mock-small")
     p.add_argument("--stall-rate", type=float, default=0.0, help="fraction of mock calls that stall")
     p.add_argument("--stall-ms", type=float, default=3000)
+    p.add_argument("--drift", action="store_true", help="compare a fixed delay with auto as the provider slows")
     args = p.parse_args()
     mock.CONFIG.update(latency_ms=300, latency_sigma=0.5, error_rate=0, rate_limit_rps=0,
                        stall_rate=args.stall_rate, stall_ms=args.stall_ms)
+    if args.drift:
+        await drift(args)
+        return
     settings = [None, *args.after]
     results: dict = {s: [] for s in settings}
     for _ in range(args.rounds):

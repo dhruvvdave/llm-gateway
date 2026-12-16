@@ -12,6 +12,7 @@ Headers the gateway understands:
     x-task:           task hint for the rules policy, e.g. "classify"
     x-run-tag:        label stored with the request log row (groups eval / load-test runs)
     x-cache: bypass   skip the response cache (evals use this so policies don't share answers)
+    x-request-timeout: seconds the whole request may take (0 < s <= 600); 504 if it runs out
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from .tracing import FASTAPI_TELEMETRY, current_trace_id, setup_tracing
 log = logging.getLogger("gateway")
 
 UI_DIR = Path(__file__).parent / "ui"
+MAX_REQUEST_TIMEOUT_S = 600
 
 
 def openai_error(status: int, message: str, type_: str, details: list[str] | None = None) -> JSONResponse:
@@ -221,7 +223,19 @@ def create_app(
         x_run_tag: str | None = Header(default=None),
         x_cache: str | None = Header(default=None),
         x_reasoning_budget: str | None = Header(default=None),
+        x_request_timeout: str | None = Header(default=None),
     ):
+        deadline = None
+        if x_request_timeout is not None:
+            try:
+                deadline = float(x_request_timeout)
+            except ValueError:
+                deadline = -1.0
+            if not 0 < deadline <= MAX_REQUEST_TIMEOUT_S:
+                return openai_error(
+                    400, f"x-request-timeout must be a number of seconds above 0 and at most {MAX_REQUEST_TIMEOUT_S}",
+                    "invalid_request_error",
+                )
         budget = None
         if x_reasoning_budget is not None:
             try:
@@ -242,7 +256,7 @@ def create_app(
         try:
             res = await router.route(
                 payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream,
-                reasoning_budget=budget,
+                reasoning_budget=budget, deadline_s=deadline,
             )
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")
@@ -255,6 +269,8 @@ def create_app(
                 attempts=len(e.errors), cache_hit=0, latency_ms=0.0, prompt_tokens=0, completion_tokens=0,
                 shadow_cost_usd=0.0, run_tag=x_run_tag, error="; ".join(e.errors)[:2000],
             )
+            if e.deadline:
+                return openai_error(504, str(e), "timeout", e.errors)
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
         headers = {"x-gateway-model": res.served_model, "x-gateway-policy": res.policy}

@@ -50,6 +50,7 @@ routing:
 reliability:
   retries: 2
   backoff_base_s: 0.05
+  deadline_s: ${GATEWAY_DEADLINE_S:-30}
   breaker:
     failure_threshold: 5
     reset_after_s: 10

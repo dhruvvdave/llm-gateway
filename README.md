@@ -34,6 +34,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Daily token limit tracked | 429s from Groq in a simulated day past its 200K tokens | 1,202 | 0 | [Models and limits](#models-and-limits) |
 | Hedged requests (mock, 2% of calls stall 3 s) | p99 latency, hedge after 650 ms | 3,220 ms | 1,025 ms (+7.7% calls) | [Hedged requests](#hedged-requests) |
 | Per-key daily budget | shadow $ one key spent in 1,000 requests, $0.01 budget | $0.0803 | $0.0116 | [Daily budgets](#daily-budgets-per-key) |
+| Request deadline (90 s default) | worst case when every provider hangs | 180 s | 90 s | [Deadlines](#request-deadlines) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -92,7 +93,7 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
 `x-run-tag` (label in the request log), `x-cache: bypass`, `x-reasoning-budget: N` (0-4096, extra thinking room
-for reasoning models). With tracing on, every response carries `x-trace-id`.
+for reasoning models), `x-request-timeout: S` (seconds the whole request may take; 504 when it runs out). With tracing on, every response carries `x-trace-id`.
 
 Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
 can leave them out of eval results.
@@ -289,6 +290,28 @@ The mock sends its first token after a quarter of its latency, so this shows the
 the provider (about 20 ms to the full reply), not how fast any real model is. Run
 `python loadtest/ttft.py --gateway http://localhost:8000 --model fast -n 10` for real numbers.
 
+## Request deadlines
+
+Each provider has its own timeout, but a request that walks a fallback chain could wait out every one of
+them in turn. `reliability.deadline_s` (`GATEWAY_DEADLINE_S`, default 90) puts one clock on the whole request:
+every upstream call's timeout is cut to the time left, a retry backoff that would overrun is skipped, and when
+time is up the gateway answers 504 instead of trying the next model. A client can set its own with
+`x-request-timeout: <seconds>`. A call cut short by the deadline isn't held against the provider's circuit
+breaker; one that hits the provider's own timeout still is. In a cascade, if the cheap answer is in but there's
+no time left to escalate, the cheap answer is returned rather than nothing.
+
+Every provider accepting the call and never answering, a request for `strong` (`python loadtest/deadline.py`,
+real time with timeouts scaled down 20x, scaled back here):
+
+| Deadline | Time until the client hears back | Upstream calls |
+|---|---|---|
+| none (before) | 180 s | 4 |
+| 90 s (default) | 90 s | 2 |
+| 30 s (`x-request-timeout: 30`) | 30 s | 1 |
+
+The provider timeout is now also enforced on the whole call, not just on each read, so a provider that
+trickles bytes can't outlast it.
+
 ## Hedged requests
 
 Free tiers sometimes sit on a request for seconds before answering. With `hedge` set on a model, a call that
@@ -471,7 +494,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 116 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 124 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -487,7 +510,7 @@ config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
 loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across
                  processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency),
-                 budget.py (per-key budget under load)
+                 budget.py (per-key budget under load), deadline.py (worst case with hung providers)
 deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```

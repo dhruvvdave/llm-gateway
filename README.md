@@ -759,7 +759,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 203 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 204 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

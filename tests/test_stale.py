@@ -64,7 +64,7 @@ async def test_outage_serves_stale_answer(make):
 
 
 async def test_providers_up_never_get_stale(make):
-    r, up, clock = make(3600)
+    r, _, clock = make(3600)
     await ask(r)
     clock.t += 120
     res = await ask(r)

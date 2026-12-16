@@ -6,6 +6,8 @@ Request flow:
             skip if provider unconfigured / breaker open / out of quota
             try up to 1 + retries times with backoff on retryable errors
     cascade only: if the cheap answer looks unsure, run call_with_fallback on the next step.
+    hedging (per model, off by default): if a model hasn't answered after hedge.after_ms, the same request
+    also goes to hedge.to, and the first answer wins; the other call is cancelled.
 """
 
 from __future__ import annotations
@@ -308,7 +310,7 @@ class Router:
         with tracer.start_as_current_span(f"model {model_name}", record_exception=False) as span:
             set_attrs(span, **{"gateway.model": model_name})
             try:
-                res = await self._call_with_fallback(model_name, payload, est_tokens)
+                res = await self._call_hedged(model_name, payload, est_tokens)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -326,11 +328,62 @@ class Router:
             })
             return res
 
-    async def _call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+    async def _call_hedged(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        """The model's fallback chain; with hedging on, raced against a second call once the first is slow.
+
+        The hedge is one call to hedge_to with no fallback of its own (the first call still has its whole
+        chain). Whichever answers first wins and the other is cancelled. A cancelled call was already counted
+        against its provider's quota, and its prompt tokens against the shadow cost, as a provider would bill
+        them. Streams aren't hedged: once a stream's first byte has gone to the client there is no switching.
+        """
+        model = self.s.models.get(model_name)
+        hedge_ms = model.hedge_after_ms if model else None
+        if not hedge_ms or payload.get("_stream"):
+            return await self._call_with_fallback(model_name, payload, est_tokens)
+        hedge_name = model.hedge_to or model_name
+        second: asyncio.Future | None = None
+        first = asyncio.ensure_future(self._call_with_fallback(model_name, payload, est_tokens))
+        try:
+            done, _ = await asyncio.wait({first}, timeout=hedge_ms / 1000)
+            if done:
+                return first.result()
+            event("hedge.start", model=model_name, hedge_model=hedge_name, after_ms=hedge_ms)
+            second = asyncio.ensure_future(
+                self._call_with_fallback(hedge_name, payload, est_tokens, chain=[hedge_name], hedge=True))
+            pending, errors = {first, second}, []
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        res = task.result()
+                    except NoRouteError as e:
+                        errors.extend(e.errors)
+                        continue
+                    loser = second if task is first else first
+                    winner = "first" if task is first else "hedge"
+                    metrics.HEDGES.labels(model_name, hedge_name, winner).inc()
+                    event("hedge.won", winner=winner, served_model=res.served_model)
+                    if pending:
+                        loser.cancel()
+                        loser_model = self.s.models[hedge_name if task is first else model_name]
+                        res.shadow_cost_usd += shadow_cost(loser_model, est_tokens, 0)
+                        res.attempts += 1
+                    res.trace = [*errors, *res.trace, f"hedge:{model_name}->{hedge_name}:{winner}_won"]
+                    return res
+            metrics.HEDGES.labels(model_name, hedge_name, "none").inc()
+            raise NoRouteError(f"no model could serve {model_name!r}, hedged with {hedge_name!r}", errors)
+        finally:
+            for task in (first, second):
+                if task is not None and not task.done():
+                    task.cancel()
+
+    async def _call_with_fallback(
+        self, model_name: str, payload: dict, est_tokens: int, chain: list[str] | None = None, hedge: bool = False,
+    ) -> RouteResult:
         errors: list[str] = []
         attempts = 0
         stream = payload.get("_stream", False)
-        for name in self.candidates(model_name):
+        for name in chain or self.candidates(model_name):
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
             if not provider.configured:
@@ -376,7 +429,11 @@ class Router:
                     if stream:
                         upstream = await self._attempt(provider, model, call_payload, attempt, stream=True)
                     else:
-                        result = await self._attempt(provider, model, call_payload, attempt)
+                        result = await self._attempt(provider, model, call_payload, attempt, hedge=hedge)
+                except asyncio.CancelledError:
+                    # The other half of a hedge won. This call says nothing about the provider's health.
+                    await asyncio.shield(breaker.release())
+                    raise
                 except ProviderError as e:
                     metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
                     kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
@@ -428,14 +485,16 @@ class Router:
 
         raise NoRouteError(f"no model could serve {model_name!r}", errors)
 
-    async def _attempt(self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False):
+    async def _attempt(
+        self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False, hedge: bool = False,
+    ):
         """One upstream call, as a CLIENT span named and tagged per the OpenTelemetry GenAI conventions.
         With stream=True it returns the open upstream response; the span then covers connecting up to the
         response headers, and the rest of the stream shows in the server span, which ends at the last byte."""
         attrs = {
             "gen_ai.operation.name": "chat", "gen_ai.provider.name": provider.name,
             "gen_ai.request.model": model.upstream, "gateway.model": model.name, "gateway.attempt": attempt + 1,
-            "gateway.stream": stream,
+            "gateway.stream": stream, "gateway.hedge": hedge,
         }
         if (mt := payload.get("max_tokens")) is not None:
             attrs["gen_ai.request.max_tokens"] = mt
@@ -446,6 +505,9 @@ class Router:
                 if stream:
                     return await self.client.start_stream(provider, model, payload)
                 r = await self.client.chat(provider, model, payload)
+            except asyncio.CancelledError:
+                set_attrs(span, **{"gateway.cancelled": True})
+                raise
             except ProviderError as e:
                 kind = e.kind or (f"http_{e.status}" if e.status else "error")
                 set_attrs(span, **{"error.type": kind, "http.response.status_code": e.status})

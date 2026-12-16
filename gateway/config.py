@@ -64,6 +64,10 @@ class ModelConfig:
     # gateway adds this many tokens to a client's max_tokens for this model, so the client's cap stays a cap
     # on the answer. None means "not a reasoning model": the x-reasoning-budget header doesn't apply.
     reasoning_budget: int | None = None
+    # Hedging: if this model hasn't answered after hedge_after_ms, send the same request to hedge_to (default:
+    # this model again) and take whichever answers first. Cuts tail latency for extra upstream calls. None = off.
+    hedge_after_ms: float | None = None
+    hedge_to: str | None = None
 
 
 @dataclass
@@ -87,6 +91,16 @@ def _opt_int(value: Any) -> int | None:
     if n < 0:
         raise ValueError(f"reasoning_budget must be >= 0, got {n}")
     return n
+
+
+def _opt_ms(value: Any) -> float | None:
+    """A delay in ms from YAML or ${VAR:-}; None (off) when absent, empty or 0."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    ms = float(value)
+    if ms < 0:
+        raise ValueError(f"hedge after_ms must be >= 0, got {ms}")
+    return ms or None
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -113,12 +127,16 @@ def load_settings(path: str | Path | None = None) -> Settings:
             price_output=float(m.get("price", {}).get("output", 0)),
             params=m.get("params") or {},
             reasoning_budget=_opt_int(m.get("reasoning_budget")),
+            hedge_after_ms=_opt_ms((m.get("hedge") or {}).get("after_ms")),
+            hedge_to=(m.get("hedge") or {}).get("to") or None,
         )
         for name, m in raw["models"].items()
     }
     for m in models.values():
         if m.provider not in providers:
             raise ValueError(f"model {m.name!r} uses unknown provider {m.provider!r}")
+        if m.hedge_to and m.hedge_to not in models:
+            raise ValueError(f"model {m.name!r} hedges to unknown model {m.hedge_to!r}")
 
     return Settings(
         providers=providers,

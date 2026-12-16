@@ -32,6 +32,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Tracing | p50 / p99 at a 20 ms mock, off → on | 29 / 100 ms | 33 / 120 ms | [Tracing](#tracing) |
 | Tracing found a wasted backoff | failover from a dead provider | 1.75 s | 0.75 s | [Tracing](#tracing) |
 | Daily token limit tracked | 429s from Groq in a simulated day past its 200K tokens | 1,202 | 0 | [Models and limits](#models-and-limits) |
+| Hedged requests (mock, 2% of calls stall 3 s) | p99 latency, hedge after 650 ms | 3,220 ms | 1,025 ms (+7.7% calls) | [Hedged requests](#hedged-requests) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -43,7 +44,7 @@ helps accuracy.
 |---|---|
 | API | `POST /v1/chat/completions` (with or without `stream=true`) and `GET /v1/models`, OpenAI-compatible. Use `model="auto"` or a logical model name. |
 | Routing policies | **fixed** (always one model), **rules** (by prompt length and task), **cascade** (cheap model first, escalate when its answer reports low confidence). |
-| Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes. |
+| Reliability | Timeouts, retries with exponential backoff on 5xx/network errors only, fallback chains per model, a per-provider circuit breaker with half-open probes, optional hedged requests against slow calls. |
 | Quota-aware routing | Tracks each provider's requests per minute and per day and tokens per minute and per day in sliding windows and routes around a provider *before* it would 429. A real 429 puts the provider on cooldown for its `Retry-After`. |
 | Reasoning budget | Reasoning models (gpt-oss) think out of `max_tokens`. `reasoning_budget` on a model adds room on top of the client's cap for that model only; `x-reasoning-budget: N` overrides it per request. Off by default. |
 | Cost | Shadow cost per request from `config/providers.yaml` prices. A cascade is charged for every step it ran. |
@@ -264,6 +265,41 @@ The mock sends its first token after a quarter of its latency, so this shows the
 the provider (about 20 ms to the full reply), not how fast any real model is. Run
 `python loadtest/ttft.py --gateway http://localhost:8000 --model fast -n 10` for real numbers.
 
+## Hedged requests
+
+Free tiers sometimes sit on a request for seconds before answering. With `hedge` set on a model, a call that
+hasn't answered after `after_ms` gets a twin: the same request to `hedge.to` (another model, ideally on another
+provider; default the same model). The first answer wins and the other call is cancelled. The hedge has no
+fallback chain of its own; the first call keeps its whole chain. Streams aren't hedged, since the first byte
+commits to one provider.
+
+```yaml
+strong:
+  hedge: {after_ms: "${STRONG_HEDGE_AFTER_MS:-}", to: big-open}   # off while empty
+```
+
+Every hedge is a second free-tier call, so it's off by default. A cancelled call still counted against its
+provider's quota and is charged its prompt tokens in shadow cost, as a provider would bill it. Set `after_ms`
+near the model's p95 latency (Grafana, "p95 latency by provider") and about 5% of requests get a twin.
+`gateway_hedges_total{winner}` counts which side won; the trace shows a `hedge:` line and a `hedge.won` event.
+
+Measured in-process against the real mock provider (`python loadtest/hedge.py`; median 300 ms with a log-normal
+tail; 2,000 requests per setting, 50 at a time, median of 3 alternating rounds):
+
+| Mock upstream | Hedge after | p50 | p95 | p99 | Extra upstream calls |
+|---|---|---|---|---|---|
+| log-normal tail only | off | 302 ms | 692 ms | 984 ms | 0% |
+| log-normal tail only | 500 ms | 303 ms | 662 ms | 830 ms | 15.0% |
+| log-normal tail only | 650 ms | 302 ms | 673 ms | 877 ms | 6.1% |
+| 2% of calls stall 3 s | off | 301 ms | 754 ms | 3,220 ms | 0% |
+| 2% of calls stall 3 s | 500 ms | 307 ms | 701 ms | 905 ms | 16.4% |
+| 2% of calls stall 3 s | 650 ms | 309 ms | 745 ms | 1,025 ms | 7.7% |
+
+With only a smooth tail, hedging trims p99 by 11% at 6% more calls; not worth a free-tier quota. Against
+stalls, which is what it's for, p99 drops from 3.2 s to about 1 s for under 8% more calls. The mock's delays
+are independent per call, the best case for hedging; a real provider that is slow tends to be slow for everyone
+at once, which is why the real config hedges `strong` (Gemini) to `big-open` (Groq), a different provider.
+
 ## Load testing
 
 ```bash
@@ -411,7 +447,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 98 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 107 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -425,7 +461,8 @@ gateway/         FastAPI app, router (policies, fallback, retries, reasoning bud
 mock_provider/   fake OpenAI-compatible provider with latency / error / rate-limit injection
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
-loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across processes)
+loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across
+                 processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency)
 deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```

@@ -7,6 +7,8 @@ Behaviour is set by environment variables and can be changed at runtime with POS
     MOCK_LATENCY_SIGMA  log-normal spread (default 0.5): a long right tail, like real providers
     MOCK_ERROR_RATE     fraction of requests that return 500 (default 0.0)
     MOCK_RATE_LIMIT_RPS requests/second before returning 429 (default 0 = unlimited)
+    MOCK_STALL_RATE     fraction of requests that stall, like a free tier queueing a request (default 0)
+    MOCK_STALL_MS       how long a stalled request waits on top of its latency (default 3000)
 
 With "stream": true it streams the answer as SSE chunks: the first token arrives after about a quarter of
 the latency (prefill), the rest is spread over the remainder (decode), so time to first token is measurable.
@@ -40,6 +42,8 @@ CONFIG = {
     "latency_sigma": float(os.environ.get("MOCK_LATENCY_SIGMA", "0.5")),
     "error_rate": float(os.environ.get("MOCK_ERROR_RATE", "0")),
     "rate_limit_rps": float(os.environ.get("MOCK_RATE_LIMIT_RPS", "0")),
+    "stall_rate": float(os.environ.get("MOCK_STALL_RATE", "0")),
+    "stall_ms": float(os.environ.get("MOCK_STALL_MS", "3000")),
 }
 QUALITY = {"mock-small": 0.70, "mock-large": 0.93, "mock-reasoner": 0.90}  # chance of the right answer
 REASONING = {"mock-reasoner": (20, 0.5)}  # median hidden reasoning tokens, log-normal spread
@@ -82,6 +86,8 @@ async def chat(request: Request):
     delay = random.lognormvariate(0, CONFIG["latency_sigma"]) * CONFIG["latency_ms"] / 1000
     if model == "mock-large":
         delay *= 2.5  # the big model is slower
+    if CONFIG["stall_rate"] and random.random() < CONFIG["stall_rate"]:
+        delay += CONFIG["stall_ms"] / 1000
     stream = bool(body.get("stream"))
     await asyncio.sleep(delay * 0.25 if stream else delay)
 

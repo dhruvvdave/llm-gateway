@@ -290,7 +290,7 @@
     },
     {
       "id": 10,
-      "title": "Fallbacks and cascade escalations",
+      "title": "Fallbacks, cascade escalations and hedges",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -319,6 +319,12 @@
           "expr": "sum by (from_model, to_model) (increase(gateway_cascade_escalations_total[1m]))",
           "legendFormat": "escalate {{from_model}}\u2192{{to_model}}",
           "refId": "B",
+          "exemplar": false
+        },
+        {
+          "expr": "sum by (model, hedge_model, winner) (increase(gateway_hedges_total[1m]))",
+          "legendFormat": "hedge {{model}}\u2192{{hedge_model}}, {{winner}} won",
+          "refId": "C",
           "exemplar": false
         }
       ]

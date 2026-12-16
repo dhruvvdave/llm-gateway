@@ -460,6 +460,10 @@ def main() -> None:
     ap.add_argument("--sweep", action="store_true", help="replay the cascade at other thresholds (offline)")
     ap.add_argument("--refresh", nargs="*", default=[], metavar="POLICY",
                     help="re-send examples already cached for these policies (e.g. to record confidences)")
+    ap.add_argument("--redo-fallbacks", nargs="*", default=[], metavar="POLICY",
+                    help="re-send cached examples of these policies on which a model was skipped or failed "
+                         "(e.g. Groq out of quota), so a quota-starved run can be repaired; the new row replaces "
+                         "the old one")
     ap.add_argument("--max-tokens", type=int, default=40)
     ap.add_argument("--low-priority", action="store_true",
                     help="send x-priority: low, so the run leaves each provider's reserved quota (QUOTA_RESERVE) free")
@@ -514,7 +518,8 @@ def main() -> None:
                 sent = 0
                 for ex in examples:
                     cached = cache.get((policy, ex["id"]))
-                    if cached and not (policy in args.refresh and "trace" not in cached):
+                    redo = policy in args.redo_fallbacks and bool(fallback_reasons(cached or {}))
+                    if cached and not redo and not (policy in args.refresh and "trace" not in cached):
                         continue
                     if args.limit is not None and sent >= args.limit:
                         break

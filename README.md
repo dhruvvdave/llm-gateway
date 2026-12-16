@@ -484,6 +484,13 @@ On the mock this rule doesn't pay off (n=300 with mock-reasoner 429ing on ~30% o
 escalated those answers. The real local-small gives no such signal, so the replay on real rows is the
 measurement that counts.
 
+If a run hit a quota and fell back, repair just those rows on a later day. The examples that already
+ran cleanly aren't sent again:
+
+```bash
+python evals/run_eval.py --policies rules --redo-fallbacks rules --sleep 2.5
+```
+
 ### Pipeline check against the mock provider
 
 These numbers come from the **mock** provider (mock-small is right ~70% of the time, mock-large ~93%), so they

@@ -84,7 +84,7 @@ async def run(limit: int | None, rate: float, seconds: float, seed: int) -> dict
         await asyncio.sleep(arrivals.expovariate(rate * SCALE))
     await asyncio.gather(*tasks)
     latencies.sort()
-    pct = lambda q: round(latencies[min(len(latencies) - 1, int(q * len(latencies)))], 1)  # noqa: E731
+    pct = lambda q: round(latencies[min(len(latencies) - 1, int(q * len(latencies)))], 1)
     return {"requests": n, "timed_out": failed, "p50_s": pct(0.5), "p95_s": pct(0.95),
             "served_local": served.get("local-small", 0), "served_cloud": n - failed - served.get("local-small", 0),
             "shadow_usd": round(cost, 4)}

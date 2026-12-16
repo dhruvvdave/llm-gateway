@@ -6,6 +6,11 @@
 	@private path /metrics /metrics/*
 	respond @private 404
 
+	# Chat requests are a few KB; match the gateway's GATEWAY_MAX_BODY_BYTES so a huge body stops here.
+	request_body {
+		max_size 4MB
+	}
+
 	reverse_proxy gateway:8000
 
 	header {

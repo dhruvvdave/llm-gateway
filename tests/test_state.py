@@ -120,6 +120,43 @@ async def test_quota_token_corrections(state):
     assert (await q.snapshot())["tpm_used"] == 0
 
 
+async def test_quota_daily_tokens(state):
+    st, clock = state
+    q = st.quota("p", rpm=None, rpd=None, tpm=None, tpd=1000)
+    assert await q.acquire(600)
+    clock.t += 3600
+    assert not await q.acquire(500)  # the minute rolled over, the day didn't
+    await q.add_tokens(-400)  # the first answer used 200
+    snap = await q.snapshot()
+    assert (snap["tpd_used"], snap["tpd_limit"]) == (200, 1000)
+    assert await q.acquire(800)
+    assert not await q.acquire(1)
+    clock.t += 86_400 - 3600 + 60  # the first request's minute leaves the window; its later correction not yet
+    assert (await q.snapshot())["tpd_used"] == 400
+    clock.t += 3600
+    assert (await q.snapshot())["tpd_used"] == 0 and await q.acquire(1000)
+
+
+async def test_quota_daily_tokens_errs_high_at_the_edge(state):
+    st, clock = state
+    clock.t = 60 * 1000  # the start of a minute
+    q = st.quota("p", rpm=None, rpd=None, tpm=None, tpd=100)
+    clock.t += 30
+    assert await q.acquire(100)
+    clock.t += 86_400 - 1  # 24 h after the request but not after the end of its minute: still counted
+    assert not await q.acquire(1)
+    clock.t += 31
+    assert await q.acquire(100)
+
+
+async def test_quota_without_tpd_reports_none(state):
+    st, _ = state
+    q = st.quota("p", rpm=5, rpd=None, tpm=None)
+    assert await q.acquire(10)
+    snap = await q.snapshot()
+    assert snap["tpd_limit"] is None and snap["rpm_used"] == 1
+
+
 async def test_unlimited_quota_still_honours_cooldown(state):
     st, clock = state
     q = st.quota("p", rpm=None, rpd=None, tpm=None)
@@ -128,6 +165,20 @@ async def test_unlimited_quota_still_honours_cooldown(state):
     assert not await q.acquire(1)
     clock.t += 31
     assert await q.acquire(1)
+
+
+async def test_spend_per_key_per_utc_day(state):
+    st, clock = state
+    clock.t = 86_400 * 20_000 + 100
+    sp = st.spend()
+    await sp.add("a", 0.25)
+    await sp.add("a", 0.5)
+    await sp.add("b", 1.0)
+    await sp.add("a", 0.0)
+    assert await sp.spent("a") == pytest.approx(0.75) and await sp.spent("b") == pytest.approx(1.0)
+    assert sp.seconds_to_reset() == pytest.approx(86_300)
+    clock.t += 86_300
+    assert await sp.spent("a") == 0.0
 
 
 async def test_rate_limiter_window(state):
@@ -152,6 +203,19 @@ async def test_cache_roundtrip(state):
     await c.put(key, UpstreamResult(body={"choices": [1]}, prompt_tokens=3, completion_tokens=4))
     hit = await c.get(key)
     assert hit.body == {"choices": [1]} and (hit.prompt_tokens, hit.completion_tokens) == (3, 4)
+
+
+
+async def test_cache_stale_entries_only_on_request(state):
+    st, clock = state
+    c = st.cache(ttl_s=60, max_entries=10, stale_s=600)
+    key = c.key("m", [{"role": "user", "content": "hi"}], {})
+    await c.put(key, UpstreamResult(body={"choices": [1]}, prompt_tokens=3, completion_tokens=4))
+    clock.t += 120  # past the TTL
+    assert await c.get(key) is None  # not served as a normal hit
+    assert (await c.get_stale(key)).body == {"choices": [1]}
+    clock.t += 600  # past TTL + stale window
+    assert await c.get_stale(key) is None
 
 
 # ---------- Redis: shared by replicas ----------
@@ -282,3 +346,12 @@ async def test_concurrent_acquires_never_overshoot(redis_replicas):
     qa, qb = a.quota("p", 5, None, None), b.quota("p", 5, None, None)
     results = await asyncio.gather(*[(qa if i % 2 else qb).acquire(1) for i in range(20)])
     assert sum(results) == 5
+
+
+async def test_low_priority_share_of_quota(state):
+    st, _ = state
+    q = st.quota("p", rpm=None, rpd=4, tpm=None, tpd=None)
+    assert await q.acquire(1, share=0.5) and await q.acquire(1, share=0.5)
+    assert not await q.acquire(1, share=0.5)  # low priority gets half of the 4
+    assert await q.acquire(1) and await q.acquire(1)  # the reserved half is still there for everyone else
+    assert not await q.acquire(1)

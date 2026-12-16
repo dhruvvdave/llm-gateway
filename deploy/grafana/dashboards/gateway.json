@@ -232,7 +232,7 @@
     },
     {
       "id": 8,
-      "title": "Cache hit ratio",
+      "title": "Saved vs the baseline model (24 h)",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -252,8 +252,8 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(gateway_cache_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)",
-          "legendFormat": "hit ratio",
+          "expr": "1 - sum(increase(gateway_shadow_cost_usd_total[24h])) / clamp_min(sum(increase(gateway_baseline_cost_usd_total[24h])), 1e-12)",
+          "legendFormat": "saved",
           "refId": "A",
           "exemplar": false
         }
@@ -261,8 +261,8 @@
     },
     {
       "id": 9,
-      "title": "Upstream errors by kind",
-      "type": "timeseries",
+      "title": "Cache hit ratio",
+      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -270,6 +270,35 @@
       "gridPos": {
         "x": 12,
         "y": 24,
+        "w": 6,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(gateway_cache_total{result=~\"hit|coalesced\"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)",
+          "legendFormat": "hit ratio",
+          "refId": "A",
+          "exemplar": false
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Upstream errors by kind",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -289,15 +318,15 @@
       ]
     },
     {
-      "id": 10,
-      "title": "Fallbacks and cascade escalations",
+      "id": 11,
+      "title": "Fallbacks, cascade escalations and hedges",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 32,
         "w": 12,
         "h": 8
@@ -320,11 +349,17 @@
           "legendFormat": "escalate {{from_model}}\u2192{{to_model}}",
           "refId": "B",
           "exemplar": false
+        },
+        {
+          "expr": "sum by (model, hedge_model, winner) (increase(gateway_hedges_total[1m]))",
+          "legendFormat": "hedge {{model}}\u2192{{hedge_model}}, {{winner}} won",
+          "refId": "C",
+          "exemplar": false
         }
       ]
     },
     {
-      "id": 11,
+      "id": 12,
       "title": "Circuit breakers open",
       "type": "stat",
       "datasource": {
@@ -332,8 +367,8 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 12,
-        "y": 32,
+        "x": 0,
+        "y": 40,
         "w": 12,
         "h": 8
       },
@@ -353,15 +388,15 @@
       ]
     },
     {
-      "id": 12,
-      "title": "Quota skips (429s avoided)",
+      "id": 13,
+      "title": "Quota skips (429s avoided) and busy providers",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 40,
         "w": 12,
         "h": 8
@@ -375,14 +410,102 @@
       "targets": [
         {
           "expr": "sum by (provider) (increase(gateway_quota_skips_total[5m]))",
-          "legendFormat": "{{provider}}",
+          "legendFormat": "{{provider}} near quota",
+          "refId": "A",
+          "exemplar": false
+        },
+        {
+          "expr": "sum by (provider) (increase(gateway_provider_busy_total[5m]))",
+          "legendFormat": "{{provider}} busy",
+          "refId": "B",
+          "exemplar": false
+        },
+        {
+          "expr": "sum by (provider) (increase(gateway_retry_budget_exhausted_total[5m]))",
+          "legendFormat": "{{provider}} retry budget spent",
+          "refId": "C",
+          "exemplar": false
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Refused or timed out",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(gateway_auth_failures_total[5m]))",
+          "legendFormat": "bad key",
+          "refId": "A",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_client_rate_limited_total[5m]))",
+          "legendFormat": "key rate limit",
+          "refId": "B",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_client_over_budget_total[5m]))",
+          "legendFormat": "key over budget",
+          "refId": "C",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_deadline_exceeded_total[5m]))",
+          "legendFormat": "deadline (504)",
+          "refId": "D",
+          "exemplar": false
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Identifiers redacted",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (kind) (increase(gateway_redactions_total[5m]))",
+          "legendFormat": "{{kind}}",
           "refId": "A",
           "exemplar": false
         }
       ]
     },
     {
-      "id": 13,
+      "id": 16,
       "title": "Failed requests (traces)",
       "type": "table",
       "datasource": {
@@ -390,8 +513,8 @@
         "uid": "tempo"
       },
       "gridPos": {
-        "x": 12,
-        "y": 40,
+        "x": 0,
+        "y": 56,
         "w": 12,
         "h": 8
       },
@@ -416,7 +539,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 17,
       "title": "Slow requests over 3 s (traces)",
       "type": "table",
       "datasource": {
@@ -424,8 +547,8 @@
         "uid": "tempo"
       },
       "gridPos": {
-        "x": 0,
-        "y": 48,
+        "x": 12,
+        "y": 56,
         "w": 12,
         "h": 8
       },

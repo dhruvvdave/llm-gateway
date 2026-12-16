@@ -1,3 +1,5 @@
+import pytest
+
 from gateway.breaker import CircuitBreaker, State
 from gateway.cache import ResponseCache
 from gateway.quota import QuotaTracker
@@ -113,3 +115,15 @@ def test_apply_reasoning_budget():
     assert apply_reasoning_budget(reasoner, {"max_tokens": 40, "_reasoning_budget": 300})[0] == {"max_tokens": 340}
     assert apply_reasoning_budget(reasoner, {"max_tokens": 40, "_reasoning_budget": 0}) == ({"max_tokens": 40}, 0)
     assert apply_reasoning_budget(plain, {"max_tokens": 40, "_reasoning_budget": 300}) == ({"max_tokens": 40}, 0)
+
+
+def test_shadow_cost_with_cached_prompt_tokens():
+    from gateway.config import ModelConfig
+    from gateway.pricing import shadow_cost
+
+    m = ModelConfig("fast", "groq", "x", 1, price_input=0.17, price_output=0.36, price_cached_input=0.09)
+    assert shadow_cost(m, 1000, 100) == pytest.approx((1000 * 0.17 + 100 * 0.36) / 1e6)
+    assert shadow_cost(m, 1000, 100, 800) == pytest.approx((200 * 0.17 + 800 * 0.09 + 100 * 0.36) / 1e6)
+    assert shadow_cost(m, 100, 0, 500) == pytest.approx(100 * 0.09 / 1e6)  # never more cached than prompt
+    plain = ModelConfig("b", "openrouter", "x", 2, price_input=0.13, price_output=0.40)
+    assert shadow_cost(plain, 1000, 0, 800) == pytest.approx(1000 * 0.13 / 1e6)  # no cached price: full price

@@ -42,6 +42,10 @@ routing:
       model: mock-small
     - when: {}
       model: mock-large
+  budget_model: mock-small
+  # What savings are measured against: the cost of sending every request straight to this model
+  # (gateway_baseline_cost_usd_total, "Saved vs always mock-large" on the dashboard).
+  baseline_model: mock-large
   cascade:
     # MOCK_CASCADE_FIRST=mock-reasoner tries the reasoning-model mock first instead.
     steps: ["${MOCK_CASCADE_FIRST:-mock-small}", mock-large]
@@ -50,6 +54,7 @@ routing:
 reliability:
   retries: 2
   backoff_base_s: 0.05
+  deadline_s: ${GATEWAY_DEADLINE_S:-30}
   breaker:
     failure_threshold: 5
     reset_after_s: 10
@@ -58,3 +63,6 @@ cache:
   enabled: true
   ttl_s: 3600
   max_entries: 5000
+  # Keep entries this much longer past ttl_s and serve one only when no model can answer (stale-if-error):
+  # an old answer to the same deterministic request instead of a 503. 0 = off.
+  stale_if_error_s: ${CACHE_STALE_IF_ERROR_S:-0}

@@ -6,6 +6,11 @@ Request flow:
             skip if provider unconfigured / breaker open / out of quota
             try up to 1 + retries times with backoff on retryable errors
     cascade only: if the cheap answer looks unsure, run call_with_fallback on the next step.
+    deadline (reliability.deadline_s, or the x-request-timeout header): one clock for the whole request.
+    Every upstream call's timeout is cut to the time left, backoffs that would overrun are skipped, and when
+    time is up the request fails with "deadline exceeded" instead of walking the rest of the chain.
+    hedging (per model, off by default): if a model hasn't answered after hedge.after_ms, the same request
+    also goes to hedge.to, and the first answer wins; the other call is cancelled.
 """
 
 from __future__ import annotations
@@ -14,29 +19,37 @@ import asyncio
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from opentelemetry.trace import SpanKind
 
 from . import metrics
 from .breaker import State
+from .cache import ResponseCache
 from .config import ModelConfig, Settings
+from .limiter import ConcurrencyLimit, RetryBudget
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
 from .state import LocalState
 from .tracing import event, fail, set_attrs, tracer
 
 POLICIES = ("fixed", "rules", "cascade")
+ASSUMED_MAX_TOKENS = 1024  # answer length assumed for a cost cap when the client sent no max_tokens
+HEDGE_WINDOW = 256  # latencies kept per model for automatic hedging
+HEDGE_MIN_SAMPLES = 20  # no automatic hedging until this many
+HEDGE_MIN_MS = 50.0
 MAX_REASONING_BUDGET = 4096
 
 
 class NoRouteError(Exception):
     """Every candidate model was unavailable or failed."""
 
-    def __init__(self, message: str, errors: list[str]):
+    def __init__(self, message: str, errors: list[str], deadline: bool = False):
         super().__init__(message)
         self.errors = errors
+        self.deadline = deadline  # True if the request ran out of time rather than out of models
 
 
 class UnknownModelError(Exception):
@@ -60,6 +73,8 @@ class RouteResult:
     ttft_ms: float | None = None  # time to first token, streamed requests only
     stream: Any = None  # an open upstream httpx.Response when the request is streamed; the caller reads it
     quota_reserved: int = 0  # tokens counted against the quota when a stream opened, corrected at its end
+    release: Any = None  # a streamed result's provider slot: call when the stream ends
+    cached_tokens: int = 0  # prompt tokens served from the provider's prompt cache
 
 
 def prompt_text(messages: list[dict]) -> str:
@@ -137,23 +152,39 @@ def _finish_reason(body: dict) -> str | None:
 
 
 class Router:
-    def __init__(self, settings: Settings, client: ProviderClient, state=None, sleep=asyncio.sleep):
+    def __init__(self, settings: Settings, client: ProviderClient, state=None, sleep=asyncio.sleep,
+                 clock=time.monotonic):
         """state: where breakers, quotas and the cache live (gateway/state.py). Default: this process."""
         self.s = settings
         self.client = client
         self.sleep = sleep
+        self.clock = clock
+        d = settings.reliability.get("deadline_s")
+        self.deadline_s = float(d) if d not in (None, "") and float(d) > 0 else None
         state = state or LocalState()
         cache_cfg = settings.cache
-        self.cache = state.cache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
+        self.stale_s = float(cache_cfg.get("stale_if_error_s") or 0)
+        self.cache = (state.cache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000), self.stale_s)
+                      if cache_cfg.get("enabled") else None)
         b = settings.reliability.get("breaker", {})
         self.breakers = {
             name: state.breaker(name, b.get("failure_threshold", 5), b.get("reset_after_s", 30))
             for name in settings.providers
         }
         self.quotas = {
-            name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"))
+            name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"), p.limits.get("tpd"))
             for name, p in settings.providers.items()
         }
+        self.slots = {
+            name: ConcurrencyLimit(p.concurrency) for name, p in settings.providers.items() if p.concurrency
+        }
+        self._latency: dict[str, deque] = {}  # recent call latencies (ms) of models with automatic hedging
+        self._hedge_ms: dict[str, tuple[int, float | None]] = {}  # model -> (samples seen, cached delay)
+        self._seen: dict[str, int] = {}
+        self._inflight: dict[str, asyncio.Future] = {}  # coalescing key -> the leader's result (or None)
+        rb = settings.reliability.get("retry_budget")
+        ratio = float(rb) if rb not in (None, "") else None
+        self.retry_budgets = {name: RetryBudget(ratio) for name in settings.providers} if ratio is not None else {}
         self.retries = int(settings.reliability.get("retries", 2))
         self.backoff = float(settings.reliability.get("backoff_base_s", 0.25))
 
@@ -177,14 +208,22 @@ class Router:
 
     async def route(
         self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
-        stream: bool = False, reasoning_budget: int | None = None,
+        stream: bool = False, reasoning_budget: int | None = None, deadline_s: float | None = None,
+        max_cost_usd: float | None = None, priority: str | None = None,
     ) -> RouteResult:
-        """Route a request. With stream=True the result carries an open upstream stream, except for the
-        cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
+        """Route a request.
+
+        With stream=True the result carries an open upstream stream, except for the cascade: it has to read a
+        whole answer to judge it, so it runs unstreamed (result.stream is None).
+        deadline_s: seconds the whole request may take (default: reliability.deadline_s).
+        max_cost_usd: skip any model whose worst-case shadow cost for this request is above it.
+        priority "low": may use only (1 - reserve) of each provider's limits.
+        """
         with tracer.start_as_current_span("route", record_exception=False) as span:
             set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
             try:
-                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget)
+                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget, deadline_s,
+                                        max_cost_usd, priority)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -203,7 +242,8 @@ class Router:
 
     async def _route(
         self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool,
-        reasoning_budget: int | None = None,
+        reasoning_budget: int | None = None, deadline_s: float | None = None, max_cost_usd: float | None = None,
+        priority: str | None = None,
     ) -> RouteResult:
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
@@ -213,6 +253,13 @@ class Router:
         payload = {**payload, "_use_cache": use_cache, "_stream": stream}
         if reasoning_budget is not None:
             payload["_reasoning_budget"] = reasoning_budget
+        if max_cost_usd is not None:
+            payload["_max_cost"] = max_cost_usd
+        if priority == "low":
+            payload["_priority"] = "low"
+        if deadline_s := deadline_s or self.deadline_s:
+            payload["_deadline"] = self.clock() + deadline_s
+            event("request.deadline", seconds=deadline_s)
 
         if requested != "auto":
             if requested not in self.s.models:
@@ -260,8 +307,11 @@ class Router:
         for i, model in enumerate(steps):
             if model in served:
                 continue  # an earlier step already fell back to this model; don't pay for it twice
+            step_payload = payload
+            if payload.get("_max_cost") is not None:  # the cap is for the whole cascade, not each step
+                step_payload = {**payload, "_max_cost": payload["_max_cost"] - total_cost}
             try:
-                res = await self.call_with_fallback(model, payload, est_tokens)
+                res = await self.call_with_fallback(model, step_payload, est_tokens)
             except NoRouteError as e:
                 trace.extend(e.errors)
                 continue
@@ -286,7 +336,7 @@ class Router:
             metrics.ESCALATIONS.labels(res.served_model, remaining[0]).inc()
             event("cascade.escalate", from_model=res.served_model, to_model=remaining[0], confidence=conf)
         if last is None:
-            raise NoRouteError("cascade: every step failed", trace)
+            raise NoRouteError("cascade: every step failed", trace, deadline=self._expired(payload))
         # The cascade pays for every step it ran, not just the last one.
         last.shadow_cost_usd = total_cost
         last.attempts = total_attempts
@@ -294,6 +344,15 @@ class Router:
         return last
 
     # ---------- fallback, retries, breaker, quota ----------
+
+    def _left(self, payload: dict) -> float | None:
+        """Seconds left before the request's deadline; None without one."""
+        d = payload.get("_deadline")
+        return None if d is None else d - self.clock()
+
+    def _expired(self, payload: dict) -> bool:
+        left = self._left(payload)
+        return left is not None and left <= 0
 
     def candidates(self, model: str) -> list[str]:
         seen, out = set(), []
@@ -308,7 +367,7 @@ class Router:
         with tracer.start_as_current_span(f"model {model_name}", record_exception=False) as span:
             set_attrs(span, **{"gateway.model": model_name})
             try:
-                res = await self._call_with_fallback(model_name, payload, est_tokens)
+                res = await self._coalesced(model_name, payload, est_tokens)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -326,11 +385,147 @@ class Router:
             })
             return res
 
-    async def _call_with_fallback(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+    def hedge_delay_ms(self, model: ModelConfig) -> float | None:
+        """When to hedge a call to `model`: its fixed after_ms, or with `auto` its recent latency at the hedge
+        quantile, once there are enough samples. These samples are kept per process."""
+        if not model.hedge_auto:
+            return model.hedge_after_ms
+        window = self._latency.get(model.name)
+        if not window or len(window) < HEDGE_MIN_SAMPLES:
+            return None
+        seen, cached = self._hedge_ms.get(model.name, (0, None))
+        total = self._seen.get(model.name, 0)
+        if cached is None or total - seen >= 16:  # recompute every 16 samples, not on every request
+            ordered = sorted(window)
+            cached = max(HEDGE_MIN_MS, ordered[min(len(ordered) - 1, int(model.hedge_quantile * len(ordered)))])
+            self._hedge_ms[model.name] = (total, cached)
+        return cached
+
+    def _observe(self, model: ModelConfig, ms: float) -> None:
+        if model.hedge_auto:
+            self._latency.setdefault(model.name, deque(maxlen=HEDGE_WINDOW)).append(ms)
+            self._seen[model.name] = self._seen.get(model.name, 0) + 1
+
+    def _coalesce_key(self, model_name: str, payload: dict) -> str | None:
+        """Requests that would get the same cached answer, or None when the answer isn't cacheable."""
+        if self.cache is None or not payload.get("_use_cache", True) or payload.get("_stream"):
+            return None
+        params = {k: v for k, v in payload.items() if k not in ("messages", "model", "metadata", "stream", "_deadline")}
+        return ResponseCache.key(f"coalesce:{model_name}", payload["messages"], params)
+
+    async def _coalesced(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        """Identical cacheable requests that arrive while one is in flight wait for it instead of each
+        calling the provider (a user double-clicking, a client retrying, a page fanned out to many users).
+        The cache only helps once the first answer is back; this covers the seconds before that.
+        Per process: other workers still make their own call, then share through the cache."""
+        key = self._coalesce_key(model_name, payload)
+        if key is None:
+            return await self._call_hedged(model_name, payload, est_tokens)
+        if (leader := self._inflight.get(key)) is not None:
+            left = self._left(payload)
+            try:
+                shared = await asyncio.wait_for(asyncio.shield(leader), left)
+            except TimeoutError:
+                raise NoRouteError(f"deadline exceeded waiting for an identical request to {model_name!r}",
+                                   ["coalesced: deadline exceeded"], deadline=True) from None
+            if shared is not None:
+                metrics.CACHE.labels("coalesced").inc()
+                return replace(shared, attempts=0, cache_hit=True, shadow_cost_usd=0.0, cached_tokens=0,
+                               trace=[f"coalesced:{shared.served_model}"], stream=None)
+            # The leader failed: try for ourselves rather than share its error, which may have been its own
+            # (its deadline, its cost cap). Concurrent failures then don't wait on each other.
+            return await self._call_hedged(model_name, payload, est_tokens)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[key] = fut
+        res = None
+        try:
+            res = await self._call_hedged(model_name, payload, est_tokens)
+            return res
+        finally:
+            if self._inflight.get(key) is fut:
+                del self._inflight[key]
+            fut.set_result(res)
+
+    async def _call_hedged(self, model_name: str, payload: dict, est_tokens: int) -> RouteResult:
+        """The model's fallback chain; with hedging on, raced against a second call once the first is slow.
+
+        The hedge is one call to hedge_to with no fallback of its own (the first call still has its whole
+        chain). Whichever answers first wins and the other is cancelled. A cancelled call was already counted
+        against its provider's quota, and its prompt tokens against the shadow cost, as a provider would bill
+        them. Streams aren't hedged: once a stream's first byte has gone to the client there is no switching.
+        """
+        model = self.s.models.get(model_name)
+        if model is None or payload.get("_stream") or not (model.hedge_after_ms or model.hedge_auto):
+            return await self._call_with_fallback(model_name, payload, est_tokens)
+        hedge_ms = self.hedge_delay_ms(model)
+        started = time.perf_counter()
+
+        def observe(res: RouteResult | None) -> None:
+            # Only the first call's own model counts; a fallback's or cache hit's latency says nothing
+            # about it. A first call cancelled because the hedge won is recorded at the time it was
+            # cancelled: a lower bound, but dropping it would hide exactly the slow calls.
+            if res is None or (res.served_model == model_name and not res.cache_hit):
+                self._observe(model, (time.perf_counter() - started) * 1000)
+
+        if hedge_ms is None:  # auto, still learning this model's latency
+            res = await self._call_with_fallback(model_name, payload, est_tokens)
+            observe(res)
+            return res
+        hedge_name = model.hedge_to or model_name
+        second: asyncio.Future | None = None
+        first = asyncio.ensure_future(self._call_with_fallback(model_name, payload, est_tokens))
+        try:
+            done, _ = await asyncio.wait({first}, timeout=hedge_ms / 1000)
+            if done:
+                observe(first.result())
+                return first.result()
+            event("hedge.start", model=model_name, hedge_model=hedge_name, after_ms=hedge_ms)
+            second = asyncio.ensure_future(
+                self._call_with_fallback(hedge_name, payload, est_tokens, chain=[hedge_name], hedge=True))
+            pending, errors = {first, second}, []
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        res = task.result()
+                    except NoRouteError as e:
+                        errors.extend(e.errors)
+                        continue
+                    loser = second if task is first else first
+                    winner = "first" if task is first else "hedge"
+                    metrics.HEDGES.labels(model_name, hedge_name, winner).inc()
+                    event("hedge.won", winner=winner, served_model=res.served_model)
+                    if task is first:
+                        observe(res)
+                    elif not first.done():
+                        observe(None)
+                    if pending:
+                        loser.cancel()
+                        loser_model = self.s.models[hedge_name if task is first else model_name]
+                        res.shadow_cost_usd += shadow_cost(loser_model, est_tokens, 0)
+                        res.attempts += 1
+                    res.trace = [*errors, *res.trace, f"hedge:{model_name}->{hedge_name}:{winner}_won"]
+                    return res
+            metrics.HEDGES.labels(model_name, hedge_name, "none").inc()
+            raise NoRouteError(f"no model could serve {model_name!r}, hedged with {hedge_name!r}", errors)
+        finally:
+            for task in (first, second):
+                if task is not None and not task.done():
+                    task.cancel()
+
+    async def _call_with_fallback(
+        self, model_name: str, payload: dict, est_tokens: int, chain: list[str] | None = None, hedge: bool = False,
+    ) -> RouteResult:
         errors: list[str] = []
         attempts = 0
         stream = payload.get("_stream", False)
-        for name in self.candidates(model_name):
+        stale_keys: list[tuple[str, str]] = []  # (model, cache key) tried, for stale-if-error
+        for name in chain or self.candidates(model_name):
+            if self._expired(payload):
+                errors.append(f"{name}: deadline exceeded, not tried")
+                if (res := await self._stale(stale_keys, errors, attempts)) is not None:
+                    return res
+                raise NoRouteError(f"deadline exceeded serving {model_name!r}", errors, deadline=True)
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
             if not provider.configured:
@@ -343,7 +538,7 @@ class Router:
             cache_key = None
             if self.cache is not None and payload.get("_use_cache", True) and not stream:
                 params = {k: v for k, v in call_payload.items()
-                          if k not in ("messages", "model", "metadata", "stream", "_use_cache", "_stream")}
+                          if k not in ("messages", "model", "metadata", "stream") and not k.startswith("_")}
                 cache_key = self.cache.key(name, payload["messages"], params)
                 if (hit := await self.cache.get(cache_key)) is not None:
                     metrics.CACHE.labels("hit").inc()
@@ -354,88 +549,170 @@ class Router:
                     )
                 if cache_key:
                     metrics.CACHE.labels("miss").inc()
+                    stale_keys.append((name, cache_key))
+
+            if model.context is not None:
+                need = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
+                if need > model.context:
+                    metrics.CONTEXT_SKIPS.labels(name).inc()
+                    errors.append(f"{name}: prompt (~{est_tokens} tokens) + output doesn't fit its {model.context}-token context window")
+                    continue
+
+            if (cap := payload.get("_max_cost")) is not None:
+                out_cap = call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or ASSUMED_MAX_TOKENS
+                worst = shadow_cost(model, est_tokens, out_cap)
+                if worst > cap:
+                    metrics.COST_CAP_SKIPS.labels(name).inc()
+                    errors.append(f"{name}: worst case ${worst:.6f} is over the ${cap:.6f} cost cap")
+                    continue
 
             breaker = self.breakers[provider.name]
             quota = self.quotas[provider.name]
             if not await breaker.allow():
                 errors.append(f"{name}: {provider.name} circuit open")
                 continue
+            slots, lease = self.slots.get(provider.name), None
+            if slots is not None:
+                left = self._left(payload)
+                wait = provider.queue_ms / 1000 if left is None else min(provider.queue_ms / 1000, left)
+                if (lease := await slots.acquire(wait)) is None:
+                    metrics.PROVIDER_BUSY.labels(provider.name).inc()
+                    errors.append(f"{name}: {provider.name} busy ({slots.limit} calls open)")
+                    await breaker.release()
+                    continue
 
             # Every attempt counts against the provider's quota when it is sent, with a worst-case token
             # estimate that is corrected once the real usage is known.
             reserve = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
-            for attempt in range(self.retries + 1):
-                if not await quota.acquire(reserve):
-                    metrics.QUOTA_SKIPS.labels(provider.name).inc()
-                    errors.append(f"{name}: {provider.name} near quota")
-                    await breaker.release()  # free a half-open probe slot we won't use
-                    break
-                attempts += 1
-                t0 = time.perf_counter()
-                try:
-                    if stream:
-                        upstream = await self._attempt(provider, model, call_payload, attempt, stream=True)
-                    else:
-                        result = await self._attempt(provider, model, call_payload, attempt)
-                except ProviderError as e:
-                    metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                    kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
-                    metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
-                    errors.append(f"{name} attempt {attempt + 1}: {e}")
-                    if e.status == 429:
-                        # Don't hammer a rate-limited provider; cool it down and move to the next model.
-                        await quota.cooldown(e.retry_after or 30)
-                        event("provider.cooldown", provider=provider.name, seconds=e.retry_after or 30)
+            handed_off = False  # a stream keeps its slot until it ends
+            try:
+                for attempt in range(self.retries + 1):
+                    left = self._left(payload)
+                    if left is not None and left <= 0:
                         await breaker.release()
+                        break  # the outer loop reports the deadline
+                    timeout = provider.timeout_s if left is None else min(provider.timeout_s, left)
+                    share = 1.0 - provider.reserve if payload.get("_priority") == "low" else 1.0
+                    if not await quota.acquire(reserve, share):
+                        metrics.QUOTA_SKIPS.labels(provider.name).inc()
+                        errors.append(f"{name}: {provider.name} near quota")
+                        await breaker.release()  # free a half-open probe slot we won't use
                         break
-                    if not e.provider_fault:
-                        # The request itself was rejected; another provider may accept it, but this
-                        # one isn't broken, so the breaker doesn't count it and we don't retry it here.
-                        await breaker.release()
-                        break
-                    if e.is_timeout:
-                        # A slow provider is likely to be slow again: count it against the breaker and
-                        # move to the next model instead of making the client wait another full timeout.
+                    attempts += 1
+                    if attempt == 0 and (rb := self.retry_budgets.get(provider.name)) is not None:
+                        rb.on_first_attempt()
+                    t0 = time.perf_counter()
+                    try:
+                        if stream:
+                            upstream = await self._attempt(provider, model, call_payload, attempt, stream=True,
+                                                           timeout=timeout)
+                        else:
+                            result = await self._attempt(provider, model, call_payload, attempt, hedge=hedge,
+                                                         timeout=timeout)
+                    except asyncio.CancelledError:
+                        # The other half of a hedge won. This call says nothing about the provider's health.
+                        await asyncio.shield(breaker.release())
+                        raise
+                    except ProviderError as e:
+                        metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                        kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
+                        metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
+                        errors.append(f"{name} attempt {attempt + 1}: {e}")
+                        if e.status == 429:
+                            # Don't hammer a rate-limited provider; cool it down and move to the next model.
+                            await quota.cooldown(e.retry_after or 30)
+                            event("provider.cooldown", provider=provider.name, seconds=e.retry_after or 30)
+                            await breaker.release()
+                            break
+                        if not e.provider_fault:
+                            # The request itself was rejected; another provider may accept it, but this
+                            # one isn't broken, so the breaker doesn't count it and we don't retry it here.
+                            await breaker.release()
+                            break
+                        if e.is_timeout and timeout < provider.timeout_s:
+                            # Cut short by the request's deadline, not the provider's own timeout: that says
+                            # little about the provider's health, so the breaker doesn't count it.
+                            await breaker.release()
+                            break
+                        if e.is_timeout:
+                            # A slow provider is likely to be slow again: count it against the breaker and
+                            # move to the next model instead of making the client wait another full timeout.
+                            state = await breaker.record_failure()
+                            metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
+                            break
                         state = await breaker.record_failure()
                         metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
-                        break
-                    state = await breaker.record_failure()
-                    metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
-                    if not e.retryable or state is not State.CLOSED or attempt == self.retries:
-                        break  # out of retries: go straight to the next model, don't wait a backoff first
-                    event("retry.backoff", provider=provider.name, attempt=attempt + 1, wait_s=self.backoff * (2**attempt))
-                    await self.sleep(self.backoff * (2**attempt))
-                    continue
+                        if not e.retryable or state is not State.CLOSED or attempt == self.retries:
+                            break  # out of retries: go straight to the next model, don't wait a backoff first
+                        if (rb := self.retry_budgets.get(provider.name)) is not None and not rb.try_spend():
+                            metrics.RETRY_BUDGET_EXHAUSTED.labels(provider.name).inc()
+                            errors.append(f"{name}: retry budget spent, not retried")
+                            break
+                        wait = self.backoff * (2**attempt)
+                        if (left := self._left(payload)) is not None and wait >= left:
+                            break  # no time to wait and retry here; the next model may still answer in time
+                        event("retry.backoff", provider=provider.name, attempt=attempt + 1, wait_s=wait)
+                        await self.sleep(wait)
+                        continue
 
-                await breaker.record_success()
-                metrics.BREAKER_OPEN.labels(provider.name).set(0)
-                notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
-                if name != model_name:
-                    metrics.FALLBACKS.labels(model_name, name).inc()
-                if stream:
-                    # Token counts arrive at the end of the stream; the caller corrects the reservation then.
-                    return RouteResult(
-                        body={}, policy="", requested_model="", served_model=name, provider=provider.name,
-                        attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
-                        shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
-                        quota_reserved=reserve,
-                    )
-                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
-                if self.cache is not None and cache_key:
-                    await self.cache.put(cache_key, result)
-                return self._result(model, provider.name, result, attempts, notes)
+                    await breaker.record_success()
+                    metrics.BREAKER_OPEN.labels(provider.name).set(0)
+                    notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
+                    if name != model_name:
+                        metrics.FALLBACKS.labels(model_name, name).inc()
+                    if stream:
+                        # Token counts arrive at the end of the stream; the caller corrects the reservation then.
+                        handed_off = True
+                        return RouteResult(
+                            body={}, policy="", requested_model="", served_model=name, provider=provider.name,
+                            attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
+                            shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
+                            quota_reserved=reserve,
+                            release=None if slots is None else (lambda s=slots, lease=lease: s.release(lease)),
+                        )
+                    metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                    await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
+                    if self.cache is not None and cache_key:
+                        await self.cache.put(cache_key, result)
+                    return self._result(model, provider.name, result, attempts, notes)
+            finally:
+                if slots is not None and not handed_off:
+                    slots.release(lease)  # done with this model (served, failed or cancelled): free its slot
 
+        if (res := await self._stale(stale_keys, errors, attempts)) is not None:
+            return res
+        if self._expired(payload):
+            raise NoRouteError(f"deadline exceeded serving {model_name!r}", errors, deadline=True)
         raise NoRouteError(f"no model could serve {model_name!r}", errors)
 
-    async def _attempt(self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False):
+    async def _stale(self, keys: list[tuple[str, str]], errors: list[str], attempts: int) -> RouteResult | None:
+        """Stale-if-error: nothing could answer, so serve an expired cached answer to the same request, if one
+        is still kept (cache.stale_if_error_s). Same model order as the chain, so the best one available wins."""
+        if not self.stale_s or self.cache is None:
+            return None
+        for name, key in keys:
+            if (hit := await self.cache.get_stale(key)) is not None:
+                metrics.CACHE.labels("stale").inc()
+                event("cache.stale_served", model=name)
+                return RouteResult(
+                    body=hit.body, policy="", requested_model="", served_model=name,
+                    provider=self.s.models[name].provider, attempts=attempts, cache_hit=True,
+                    prompt_tokens=hit.prompt_tokens, completion_tokens=hit.completion_tokens, shadow_cost_usd=0.0,
+                    trace=[*errors, f"stale:{name}"],
+                )
+        return None
+
+    async def _attempt(
+        self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False, hedge: bool = False,
+        timeout: float | None = None,
+    ):
         """One upstream call, as a CLIENT span named and tagged per the OpenTelemetry GenAI conventions.
         With stream=True it returns the open upstream response; the span then covers connecting up to the
         response headers, and the rest of the stream shows in the server span, which ends at the last byte."""
         attrs = {
             "gen_ai.operation.name": "chat", "gen_ai.provider.name": provider.name,
             "gen_ai.request.model": model.upstream, "gateway.model": model.name, "gateway.attempt": attempt + 1,
-            "gateway.stream": stream,
+            "gateway.stream": stream, "gateway.hedge": hedge,
         }
         if (mt := payload.get("max_tokens")) is not None:
             attrs["gen_ai.request.max_tokens"] = mt
@@ -443,9 +720,20 @@ class Router:
             f"chat {model.upstream}", kind=SpanKind.CLIENT, attributes=attrs, record_exception=False
         ) as span:
             try:
+                # httpx's timeout limits each phase (connect, each read), so a provider that trickles bytes
+                # can outlast it; the deadline needs a hard limit on the whole call.
+                call = (self.client.start_stream(provider, model, payload, timeout=timeout) if stream
+                        else self.client.chat(provider, model, payload, timeout=timeout))
+                try:
+                    r = await asyncio.wait_for(call, timeout) if timeout is not None else await call
+                except TimeoutError as e:
+                    why = " (request deadline)" if timeout < provider.timeout_s else ""
+                    raise ProviderError(provider.name, f"timeout after {timeout:g}s{why}", kind="timeout") from e
                 if stream:
-                    return await self.client.start_stream(provider, model, payload)
-                r = await self.client.chat(provider, model, payload)
+                    return r
+            except asyncio.CancelledError:
+                set_attrs(span, **{"gateway.cancelled": True})
+                raise
             except ProviderError as e:
                 kind = e.kind or (f"http_{e.status}" if e.status else "error")
                 set_attrs(span, **{"error.type": kind, "http.response.status_code": e.status})
@@ -465,6 +753,7 @@ class Router:
             body=r.body, policy="", requested_model="", served_model=model.name, provider=provider,
             attempts=attempts, cache_hit=False, prompt_tokens=r.prompt_tokens,
             completion_tokens=r.completion_tokens,
-            shadow_cost_usd=shadow_cost(model, r.prompt_tokens, r.completion_tokens),
+            shadow_cost_usd=shadow_cost(model, r.prompt_tokens, r.completion_tokens, r.cached_tokens),
+            cached_tokens=r.cached_tokens,
             trace=[*trace, f"served:{model.name}"],
         )

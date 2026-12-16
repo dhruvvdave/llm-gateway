@@ -41,6 +41,7 @@ class UpstreamResult:
     body: dict[str, Any]
     prompt_tokens: int
     completion_tokens: int
+    cached_tokens: int = 0  # prompt tokens the provider served from its prompt cache (cheaper)
 
 
 class ProviderClient:
@@ -55,8 +56,8 @@ class ProviderClient:
         # Model defaults (e.g. reasoning_effort) apply only where the client didn't set the field itself.
         body = {**model.params, **payload, "model": model.upstream, "stream": stream}
         body.pop("metadata", None)  # gateway-only fields; some providers reject unknown keys
-        body.pop("_use_cache", None)
-        body.pop("_stream", None)
+        for key in [k for k in body if k.startswith("_")]:  # _use_cache, _stream, _deadline, ...
+            del body[key]
         if stream:
             # Ask for a final usage chunk so streamed requests get real token counts and shadow cost.
             body["stream_options"] = {**(payload.get("stream_options") or {}), "include_usage": True}
@@ -74,16 +75,20 @@ class ProviderClient:
                 pass
         return ProviderError(provider.name, text[:300], status=resp.status_code, retry_after=retry_after)
 
-    async def start_stream(self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any]) -> httpx.Response:
-        """Open a streaming call and check its status. The caller reads the SSE lines and must aclose() it."""
+    async def start_stream(
+        self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any], timeout: float | None = None,
+    ) -> httpx.Response:
+        """Open a streaming call and check its status. The caller reads the SSE lines and must aclose() it.
+        timeout: seconds, at most the provider's own timeout (a request deadline can shorten it)."""
+        timeout = provider.timeout_s if timeout is None else timeout
         headers, body = self._request(provider, model, payload, stream=True)
         req = self.client.build_request(
-            "POST", f"{provider.base_url}/chat/completions", json=body, headers=headers, timeout=provider.timeout_s
+            "POST", f"{provider.base_url}/chat/completions", json=body, headers=headers, timeout=timeout
         )
         try:
             resp = await self.client.send(req, stream=True)
         except httpx.TimeoutException as e:
-            raise ProviderError(provider.name, f"timeout after {provider.timeout_s:g}s ({type(e).__name__})",
+            raise ProviderError(provider.name, f"timeout after {timeout:g}s ({type(e).__name__})",
                                 kind="timeout") from e
         except httpx.HTTPError as e:
             raise ProviderError(provider.name, f"network: {type(e).__name__} {e}", kind="network") from e
@@ -93,15 +98,18 @@ class ProviderClient:
             raise self._error(provider, resp, text)
         return resp
 
-    async def chat(self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any]) -> UpstreamResult:
+    async def chat(
+        self, provider: ProviderConfig, model: ModelConfig, payload: dict[str, Any], timeout: float | None = None,
+    ) -> UpstreamResult:
+        timeout = provider.timeout_s if timeout is None else timeout
         headers, body = self._request(provider, model, payload, stream=False)
 
         try:
             resp = await self.client.post(
-                f"{provider.base_url}/chat/completions", json=body, headers=headers, timeout=provider.timeout_s
+                f"{provider.base_url}/chat/completions", json=body, headers=headers, timeout=timeout
             )
         except httpx.TimeoutException as e:
-            msg = f"timeout after {provider.timeout_s:g}s ({type(e).__name__})"
+            msg = f"timeout after {timeout:g}s ({type(e).__name__})"
             raise ProviderError(provider.name, msg, kind="timeout") from e
         except httpx.HTTPError as e:
             raise ProviderError(provider.name, f"network: {type(e).__name__} {e}", kind="network") from e
@@ -115,7 +123,18 @@ class ProviderClient:
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise ProviderError(provider.name, f"malformed response: {resp.text[:200]}", kind="bad_response") from e
         prompt, completion = usage_tokens(data.get("usage"))
-        return UpstreamResult(body=data, prompt_tokens=prompt, completion_tokens=completion)
+        return UpstreamResult(body=data, prompt_tokens=prompt, completion_tokens=completion,
+                              cached_tokens=cached_tokens(data.get("usage")))
+
+
+def cached_tokens(usage: dict | None) -> int:
+    """Prompt tokens served from the provider's prompt cache (OpenAI's prompt_tokens_details.cached_tokens,
+    which Groq and Gemini's OpenAI-compatible API also report). 0 if the provider doesn't say."""
+    details = (usage or {}).get("prompt_tokens_details") or {}
+    try:
+        return int(details.get("cached_tokens") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def usage_tokens(usage: dict | None) -> tuple[int, int]:

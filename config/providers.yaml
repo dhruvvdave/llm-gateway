@@ -12,7 +12,12 @@ providers:
     base_url: ${OLLAMA_BASE_URL:-http://ollama:11434/v1}
     api_key_env: null            # local, no key
     timeout_s: 60
-    limits: {}                   # no quota on your own laptop
+    limits:                      # no quota on your own laptop, but it only generates so many answers at once
+      # Calls open at once (empty = no limit). Set it to Ollama's OLLAMA_NUM_PARALLEL (often 1-4 on a laptop):
+      # a request past it waits up to queue_ms for a slot, then goes down its fallback chain instead of
+      # queueing inside Ollama behind every answer ahead of it.
+      concurrency: ${OLLAMA_CONCURRENCY:-}
+      queue_ms: ${OLLAMA_QUEUE_MS:-500}
 
   groq:
     base_url: https://api.groq.com/openai/v1
@@ -21,7 +26,10 @@ providers:
     limits:                      # free tier, per model in reality; tracked per provider here (conservative)
       rpm: 30
       rpd: 1000
-      tpm: 8000                  # also 200K tokens/day, not tracked yet
+      tpm: 8000
+      tpd: 200000                # tokens per day; the gateway routes around Groq before it runs out
+      # Share of each limit kept from x-priority: low requests (evals, batch jobs) for interactive use.
+      reserve: ${QUOTA_RESERVE:-0}
 
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
@@ -31,6 +39,7 @@ providers:
       rpm: 10
       rpd: 250
       tpm: 250000
+      reserve: ${QUOTA_RESERVE:-0}
 
   openrouter:
     base_url: https://openrouter.ai/api/v1
@@ -52,13 +61,17 @@ models:
     provider: ollama
     upstream: qwen2.5:1.5b
     tier: 0
+    # Ollama gives a model 4k tokens of context on a machine with under 24 GB of VRAM (a laptop) and cuts
+    # longer prompts off without saying so. Match OLLAMA_CONTEXT_LENGTH if you raised it.
+    context: ${LOCAL_CONTEXT:-4096}
     price: {input: 0.0, output: 0.0}
 
   fast:
     provider: groq
     upstream: openai/gpt-oss-20b
     tier: 1
-    price: {input: 0.17, output: 0.36}   # Groq model page, Dec 2026
+    context: 131072
+    price: {input: 0.17, cached_input: 0.09, output: 0.36}   # Groq model page, Dec 2026
     # gpt-oss is a reasoning model; keep reasoning short for classification. "low" is the lowest Groq offers.
     params: {reasoning_effort: low}
     # Its hidden reasoning comes out of max_tokens, so a small cap can end mid-thought with no answer
@@ -71,16 +84,23 @@ models:
     provider: gemini
     upstream: gemini-3.5-flash-lite
     tier: 2
-    price: {input: 0.30, output: 2.50}
+    context: 1048576
+    price: {input: 0.30, cached_input: 0.03, output: 2.50}   # Gemini API pricing page, Dec 2026
     # Gemini Flash "thinks" before answering by default, which is slow and burns output tokens.
     # Low effort is plenty for classification. A request can still override it.
     params: {reasoning_effort: low}
+    # Hedging: if Gemini hasn't answered after N ms, also ask big-open (Groq) and take the first answer.
+    # Off by default: every hedge spends a second free-tier call. N = auto hedges after Gemini's own recent
+    # p95 latency (about 5% of requests); or set N by hand near strong's p95 (Grafana, "p95 latency by
+    # provider"). See README, "Hedged requests".
+    hedge: {after_ms: "${STRONG_HEDGE_AFTER_MS:-}", to: big-open}
 
   big-open:
     provider: groq
     upstream: openai/gpt-oss-120b
     tier: 2
-    price: {input: 0.15, output: 0.60}
+    context: 131072
+    price: {input: 0.15, cached_input: 0.075, output: 0.60}   # cached: Groq's 50% prompt-cache discount
     reasoning_budget: 0   # a reasoning model too; 0 = off, but x-reasoning-budget applies to it
 
   backup:
@@ -124,6 +144,11 @@ routing:
       model: local-small
     - when: {}
       model: strong
+  # A key past GATEWAY_KEY_BUDGET_DOWNGRADE_AT of its daily budget has its model="auto" requests sent here.
+  budget_model: local-small
+  # What savings are measured against: the cost of sending every request straight to this model
+  # (gateway_baseline_cost_usd_total, "Saved vs always strong" on the dashboard).
+  baseline_model: strong
   cascade:
     # Try cheap first; escalate if the answer looks unsure.
     steps: [fast, strong]
@@ -136,6 +161,13 @@ routing:
 reliability:
   retries: 2
   backoff_base_s: 0.25
+  # Retries per provider are kept under this share of its first attempts (a retry budget), so a provider
+  # failing half its calls isn't sent nearly twice the traffic; past it, a failed call goes straight to the
+  # next model. Below about 15% errors it changes nothing. Empty = retry every retryable failure.
+  retry_budget: ${RETRY_BUDGET:-0.2}
+  # The most a whole request may take, across retries, fallbacks and cascade steps. Each upstream call's
+  # timeout is cut to the time left. A client can ask for less (or more) with x-request-timeout: <seconds>.
+  deadline_s: ${GATEWAY_DEADLINE_S:-90}
   breaker:
     failure_threshold: 5        # consecutive failures before opening
     reset_after_s: 30           # how long to stay open before a half-open probe
@@ -144,3 +176,6 @@ cache:
   enabled: true
   ttl_s: 3600
   max_entries: 5000
+  # Keep entries this much longer past ttl_s and serve one only when no model can answer (stale-if-error):
+  # an old answer to the same deterministic request instead of a 503. 0 = off.
+  stale_if_error_s: ${CACHE_STALE_IF_ERROR_S:-0}

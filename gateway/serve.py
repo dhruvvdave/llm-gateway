@@ -5,6 +5,9 @@
                       share rate limits, quotas, breakers and the cache (gateway/state.py); without it,
                       each worker keeps its own and a 20/min key limit becomes 20/min per worker.
     HOST, PORT        default 0.0.0.0 and 8000
+    GATEWAY_DRAIN_S   on SIGTERM, how long requests already in flight get to finish (default 50). Keep it
+                      under the container's stop grace period (60 s in docker-compose.prod.yml), or Docker
+                      kills them first.
 
 With several workers, Prometheus counters live in files under PROMETHEUS_MULTIPROC_DIR so /metrics adds
 up every worker instead of reporting whichever one answered the scrape.
@@ -37,6 +40,7 @@ def main() -> None:
         "gateway.main:create_app", factory=True, workers=workers,
         host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8000")),
         proxy_headers=True,
+        timeout_graceful_shutdown=int(os.environ.get("GATEWAY_DRAIN_S") or 50),
     )
 
 

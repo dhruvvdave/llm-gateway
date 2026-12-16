@@ -546,3 +546,134 @@ def test_streaming_applies_reasoning_budget(env):
     r = ask(client, model="fast", stream=True, max_tokens=40, headers={"x-reasoning-budget": "200"})
     assert sent[0]["max_tokens"] == 240 and sent[0]["stream"] is True
     assert "reasoning_budget:fast=+200" in stream_events(r)[-1]["x_gateway"]["trace"]
+
+
+def test_cached_prompt_tokens_are_charged_at_the_cached_price(env):
+    client, fake, _ = env
+    body = completion("ok", prompt_tokens=1000, completion_tokens=20)
+    body["usage"]["prompt_tokens_details"] = {"cached_tokens": 896}
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=body))
+    gw = ask(client, "q", model="fast").json()["x_gateway"]
+    assert gw["shadow_cost_usd"] == pytest.approx((104 * 0.17 + 896 * 0.09 + 20 * 0.36) / 1e6)
+
+
+def test_streamed_cached_tokens_are_charged_at_the_cached_price(env):
+    client, fake, _ = env
+    usage = {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020,
+             "prompt_tokens_details": {"cached_tokens": 896}}
+    fake.set("api.groq.com", lambda b: httpx.Response(
+        200, text=sse_body(["o", "k"], usage), headers={"content-type": "text/event-stream"}))
+    events = stream_events(ask(client, "q", model="fast", stream=True))
+    assert events[-1]["x_gateway"]["shadow_cost_usd"] == pytest.approx((104 * 0.17 + 896 * 0.09 + 20 * 0.36) / 1e6)
+
+
+def test_max_cost_skips_models_that_could_cost_more(env):
+    client, fake, _ = env
+    # strong's worst case for a short prompt and max_tokens 100: ~100 * $2.50/M = $0.00025; big-open's ~$0.00006
+    r = ask(client, model="strong", max_tokens=100, headers={"x-max-cost-usd": "0.0001"})
+    gw = r.json()["x_gateway"]
+    assert r.status_code == 200 and gw["served_model"] == "big-open"
+    assert any("cost cap" in t for t in gw["trace"])
+    assert ("generativelanguage.googleapis.com", "gemini-3.5-flash-lite") not in fake.calls
+
+
+def test_max_cost_nothing_fits(env):
+    client, _, _ = env
+    r = ask(client, model="strong", max_tokens=100, headers={"x-max-cost-usd": "0"})
+    assert r.status_code == 400 and r.json()["error"]["type"] == "cost_cap_exceeded"
+    assert ask(client, headers={"x-max-cost-usd": "cheap"}).status_code == 400
+
+
+def test_max_cost_covers_the_whole_cascade(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=completion('{"category": "x", "confidence": 0.2}')))
+    # fast costs ~$0.000024 here; strong's worst case (~$0.00025) fits a $0.00027 cap alone, not after fast,
+    # so the escalation goes down strong's fallback chain to big-open, which fits
+    r = ask(client, max_tokens=100, headers={"x-routing-policy": "cascade", "x-max-cost-usd": "0.00027"})
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "big-open" and any(t.startswith("strong:") and "cost cap" in t for t in gw["trace"])
+    assert gw["shadow_cost_usd"] <= 0.00027
+
+
+def test_low_priority_leaves_the_reserve(env):
+    client, _, app = env
+    router = app.state.router
+    router.s.providers["groq"].reserve = 0.5
+    from gateway.state import LocalState
+    router.quotas["groq"] = LocalState().quota("groq", None, 4, None)
+    low = {"x-priority": "low"}
+    served = [ask(client, f"l{i}", model="fast", headers=low).json()["x_gateway"]["served_model"] for i in range(3)]
+    assert served == ["fast", "fast", "local-small"]  # the third low request is kept off Groq's reserve
+    assert ask(client, "n", model="fast").json()["x_gateway"]["served_model"] == "fast"
+    assert ask(client, "bad", headers={"x-priority": "urgent"}).status_code == 400
+
+
+def test_developer_role_sent_as_system(env):
+    client, fake, _ = env
+    sent = []
+    fake.set("generativelanguage.googleapis.com", lambda b: (sent.append(b["messages"]), httpx.Response(200, json=completion("ok")))[1])
+    r = client.post("/v1/chat/completions", json={"model": "strong", "messages": [
+        {"role": "developer", "content": "Answer in one word."}, {"role": "user", "content": "hi"}]})
+    assert r.status_code == 200
+    assert [m["role"] for m in sent[0]] == ["system", "user"]
+
+
+def test_long_prompt_skips_small_context_model(env):
+    client, fake, _ = env
+    long = "word " * 4000  # ~5,000 tokens: over local-small's 4k context
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": long}]})
+    assert r.status_code == 200
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "fast"
+    assert all(host != "ollama.local" for host, _ in fake.calls)
+
+
+def test_short_prompt_still_goes_local(env):
+    client, _, _ = env
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.json()["x_gateway"]["served_model"] == "local-small"
+
+
+def test_prompt_too_long_for_every_model_is_400(env):
+    client, _, app = env
+    for m in app.state.router.s.models.values():
+        m.context = 1000
+    r = client.post("/v1/chat/completions", json={"model": "strong", "messages": [{"role": "user", "content": "word " * 2000}]})
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "context_length_exceeded"
+
+
+def test_oversized_body_refused_before_parsing(env, monkeypatch):
+    client, fake, _ = env
+    big = {"model": "strong", "messages": [{"role": "user", "content": "x" * (5 * 1024 * 1024)}]}
+    r = client.post("/v1/chat/completions", json=big)
+    assert r.status_code == 413 and r.json()["error"]["type"] == "request_too_large"
+    assert fake.calls == []
+
+
+def test_oversized_chunked_body_refused(env):
+    client, fake, _ = env
+
+    def chunks():
+        yield b'{"model": "strong", "messages": [{"role": "user", "content": "'
+        for _ in range(80):
+            yield b"x" * 65536
+        yield b'"}]}'
+
+    r = client.post("/v1/chat/completions", content=chunks(), headers={"content-type": "application/json"})
+    assert r.status_code == 413
+    assert fake.calls == []
+
+
+def test_baseline_cost_counts_what_strong_would_have_cost(env):
+    client, _, _ = env
+    from gateway import metrics
+
+    def value(policy):
+        return metrics.BASELINE_COST.labels(policy)._value.get()
+
+    before = value("direct")
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.json()["x_gateway"]["shadow_cost_usd"] == 0  # local is free
+    # The fake upstream reports 100 prompt + 20 completion tokens; at strong's $0.30 / $2.50 per 1M:
+    assert value("direct") - before == pytest.approx((100 * 0.30 + 20 * 2.50) / 1e6)

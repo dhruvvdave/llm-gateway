@@ -33,15 +33,30 @@ UPSTREAM_LATENCY = Histogram(
 UPSTREAM_ERRORS = Counter("gateway_upstream_errors_total", "Failed upstream calls", ["provider", "kind"])
 TOKENS = Counter("gateway_tokens_total", "Tokens processed", ["model", "direction"])
 SHADOW_COST = Counter("gateway_shadow_cost_usd_total", "What requests would have cost at paid prices", ["model"])
+BASELINE_COST = Counter("gateway_baseline_cost_usd_total", "What the same requests would have cost sent straight to the baseline model (routing.baseline_model), at paid prices", ["policy"])
+PROVIDER_BUSY = Counter("gateway_provider_busy_total", "Requests sent past a provider whose concurrency limit was full", ["provider"])
+RETRY_BUDGET_EXHAUSTED = Counter("gateway_retry_budget_exhausted_total", "Failed calls not retried because the provider's retry budget was spent", ["provider"])
 CACHE = Counter("gateway_cache_total", "Response cache lookups", ["result"])
 FALLBACKS = Counter("gateway_fallbacks_total", "Requests served by a model other than the first choice", ["from_model", "to_model"])
 ESCALATIONS = Counter("gateway_cascade_escalations_total", "Cascade policy escalations", ["from_model", "to_model"])
 BREAKER_OPEN = Gauge(
     "gateway_breaker_open", "1 if the provider's circuit breaker is open", ["provider"], multiprocess_mode="livemax"
 )
+HEDGES = Counter(
+    "gateway_hedges_total", "Hedged requests: a second call sent because the first was slow, and which won",
+    ["model", "hedge_model", "winner"],
+)
+REDACTIONS = Counter("gateway_redactions_total", "Identifiers masked before a prompt left the gateway", ["kind"])
+CONTEXT_SKIPS = Counter("gateway_context_skips_total", "Models skipped because the prompt plus max_tokens wouldn't fit their context window", ["model"])
+COST_CAP_SKIPS = Counter("gateway_cost_cap_skips_total", "Models skipped because they could cost more than x-max-cost-usd", ["model"])
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")
+DEADLINE_EXCEEDED = Counter("gateway_deadline_exceeded_total", "Requests that ran out of time (answered 504)")
+BUDGET_DOWNGRADES = Counter(
+    "gateway_budget_downgrades_total", "Auto requests sent to the budget model because the key was near its budget"
+)
+CLIENT_OVER_BUDGET = Counter("gateway_client_over_budget_total", "Requests refused by the per-key daily budget")
 STATE_FALLBACKS = Counter(
     "gateway_state_fallbacks_total", "Redis calls that failed, so in-process state was used instead"
 )

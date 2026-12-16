@@ -289,6 +289,10 @@ def create_app(
         router: Router = request.app.state.router
         payload = req.model_dump(exclude_none=True)
         payload.pop("stream", None)
+        # Newer OpenAI SDKs send instructions as role "developer". Groq, Gemini and Ollama's OpenAI-compatible
+        # endpoints don't all know it; to them it's a system message.
+        payload["messages"] = [{**m, "role": "system"} if m.get("role") == "developer" else m
+                               for m in payload["messages"]]
         policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
         downgraded = False
         if req.model == "auto" and getattr(request.state, "budget_low", False) and settings.routing.get("budget_model"):

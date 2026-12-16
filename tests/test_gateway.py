@@ -606,3 +606,13 @@ def test_low_priority_leaves_the_reserve(env):
     assert served == ["fast", "fast", "local-small"]  # the third low request is kept off Groq's reserve
     assert ask(client, "n", model="fast").json()["x_gateway"]["served_model"] == "fast"
     assert ask(client, "bad", headers={"x-priority": "urgent"}).status_code == 400
+
+
+def test_developer_role_sent_as_system(env):
+    client, fake, _ = env
+    sent = []
+    fake.set("generativelanguage.googleapis.com", lambda b: (sent.append(b["messages"]), httpx.Response(200, json=completion("ok")))[1])
+    r = client.post("/v1/chat/completions", json={"model": "strong", "messages": [
+        {"role": "developer", "content": "Answer in one word."}, {"role": "user", "content": "hi"}]})
+    assert r.status_code == 200
+    assert [m["role"] for m in sent[0]] == ["system", "user"]

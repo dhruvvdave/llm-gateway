@@ -199,10 +199,14 @@ class Router:
         stream: bool = False, reasoning_budget: int | None = None, deadline_s: float | None = None,
         max_cost_usd: float | None = None, priority: str | None = None,
     ) -> RouteResult:
-        """Route a request. priority "low": may use only (1 - reserve) of each provider's limits. deadline_s: seconds the whole request may take (default: reliability.deadline_s).
+        """Route a request.
+
+        With stream=True the result carries an open upstream stream, except for the cascade: it has to read a
+        whole answer to judge it, so it runs unstreamed (result.stream is None).
+        deadline_s: seconds the whole request may take (default: reliability.deadline_s).
         max_cost_usd: skip any model whose worst-case shadow cost for this request is above it.
- With stream=True the result carries an open upstream stream, except for the
-        cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
+        priority "low": may use only (1 - reserve) of each provider's limits.
+        """
         with tracer.start_as_current_span("route", record_exception=False) as span:
             set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
             try:
@@ -619,7 +623,8 @@ class Router:
                 try:
                     r = await asyncio.wait_for(call, timeout) if timeout is not None else await call
                 except TimeoutError as e:
-                    raise ProviderError(provider.name, f"timeout after {timeout:g}s (deadline)", kind="timeout") from e
+                    why = " (request deadline)" if timeout < provider.timeout_s else ""
+                    raise ProviderError(provider.name, f"timeout after {timeout:g}s{why}", kind="timeout") from e
                 if stream:
                     return r
             except asyncio.CancelledError:

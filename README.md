@@ -204,12 +204,17 @@ The table goes to `evals/results/results.md`.
 fast = gpt-oss-20b on Groq, strong = gemini-3.5-flash-lite, cascade threshold 0.7, `max_tokens` 40. Shadow cost
 at paid prices; nothing was paid.
 
-| Policy | n | Accuracy | Shadow cost / 1k req | Escalated to strong |
-|---|---|---|---|---|
-| fixed (always strong) | 50 | 100% | $0.0571 | |
-| rules (fast for classify) | 50 | 80% | $0.0355 | |
-| cascade, before | 50 | 86% | $0.0392 | 6% |
-| cascade, distrusting cut-off answers | 50 | 94% | $0.0513 | 28% |
+| Policy | n | Accuracy | 95% CI | Shadow cost / 1k req | Escalated to strong |
+|---|---|---|---|---|---|
+| fixed (always strong) | 50 | 100% | 93-100% | $0.0571 | |
+| rules (fast for classify) | 50 | 80% | 67-89% | $0.0355 | |
+| cascade, before | 50 | 86% | 74-93% | $0.0392 | 6% |
+| cascade, distrusting cut-off answers | 50 | 94% | 84-98% | $0.0513 | 28% |
+
+At 50 examples each accuracy is only known to within about ±10 points (Wilson intervals above), so the
+remaining runs to 300 matter. The report prints these intervals, and `--compare` tests a paired difference
+(exact McNemar test on the examples one run got right and the other wrong, plus a bootstrap interval for the
+change), so a before/after is called a win only when it is unlikely to be chance.
 
 About a fifth of gpt-oss's answers ran out of `max_tokens` while it was still reasoning. The cascade used to
 take those half-answers at face value. Now it escalates them, which recovers 8 points of accuracy for 31% more
@@ -521,7 +526,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 127 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 130 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

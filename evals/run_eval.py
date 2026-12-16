@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import random
 import re
 import statistics
 import sys
@@ -98,6 +100,46 @@ def summarize(rows: list[dict]) -> dict:
     }
 
 
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% interval for a proportion k/n (Wilson score): honest at small n and near 0% or 100%."""
+    if n == 0:
+        return 0.0, 1.0
+    p = k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def mcnemar_p(up: int, down: int) -> float:
+    """Exact two-sided McNemar test on the paired flips: how likely is a split this lopsided by chance
+    if A and B were equally accurate? Only examples one got right and the other wrong carry information."""
+    n = up + down
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(up, down) + 1)) / 2**n
+    return min(1.0, 2 * tail)
+
+
+def paired_bootstrap(a: list[bool], b: list[bool], reps: int = 4000, seed: int = 0) -> tuple[float, float]:
+    """95% interval for accuracy(B) - accuracy(A), resampling examples with their pair intact."""
+    rng, n = random.Random(seed), len(a)
+    diffs = []
+    for _ in range(reps):
+        idx = [rng.randrange(n) for _ in range(n)]
+        diffs.append(sum(b[i] - a[i] for i in idx) / n)
+    diffs.sort()
+    return diffs[int(0.025 * reps)], diffs[int(0.975 * reps) - 1]
+
+
+def significance_line(a: list[bool], b: list[bool], up: int, down: int) -> str:
+    lo, hi = paired_bootstrap(a, b)
+    p = mcnemar_p(up, down)
+    verdict = ("so the difference is unlikely to be chance" if p < 0.05 else
+               "so this many examples can't tell them apart yet")
+    return (f"Accuracy change {(sum(b) - sum(a)) / len(a) * 100:+.1f} pts, 95% CI {lo * 100:+.1f} to "
+            f"{hi * 100:+.1f} pts (paired bootstrap); McNemar exact p = {p:.3f}, {verdict}.")
+
+
 def compare(a: dict, b: dict, policies: list[str], names: tuple[str, str]) -> str:
     """Side by side, on the examples both cache files have for each policy, so the numbers are paired."""
     lines = []
@@ -123,6 +165,7 @@ def compare(a: dict, b: dict, policies: list[str], names: tuple[str, str]) -> st
             "| p95 latency " + _rel(sa, sb, "p95", ".0f", post=" ms"),
             "",
             f"B got {flips_up} examples right that A got wrong, and {flips_down} wrong that A got right.",
+            significance_line([ra[i]["correct"] for i in ids], [rb[i]["correct"] for i in ids], flips_up, flips_down),
             "",
         ]
     return "\n".join(lines).rstrip() if lines else "No policy has examples in both files."
@@ -278,14 +321,16 @@ def sweep_tokens(cache: dict, fixed_rows: dict, thresholds: list[int]) -> str:
 
 def report(cache: dict, policies: list[str]) -> str:
     lines = [
-        "| Policy | n | Accuracy | Shadow cost / 1k req | p50 latency | p95 latency | Escalated | Models used |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Policy | n | Accuracy | 95% CI | Shadow cost / 1k req | p50 latency | p95 latency | Escalated | Models used |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for policy in policies:
         rows = [r for (p, _), r in cache.items() if p == policy and r.get("ok")]
         if not rows:
             continue
-        acc = sum(r["correct"] for r in rows) / len(rows)
+        right = sum(r["correct"] for r in rows)
+        acc = right / len(rows)
+        lo, hi = wilson(right, len(rows))
         cost = statistics.fmean(r["cost"] for r in rows) * 1000
         lats = [r["latency_ms"] for r in rows]
         models: dict[str, int] = {}
@@ -294,7 +339,7 @@ def report(cache: dict, policies: list[str]) -> str:
         mix = ", ".join(f"{m} {c * 100 // len(rows)}%" for m, c in sorted(models.items(), key=lambda x: -x[1]))
         esc = f"{sum(was_escalated(r) for r in rows) / len(rows):.0%}" if policy == "cascade" else "-"
         lines.append(
-            f"| {policy} | {len(rows)} | {acc:.1%} | ${cost:.4f} | {percentile(lats, .5):.0f} ms | "
+            f"| {policy} | {len(rows)} | {acc:.1%} | {lo:.0%}-{hi:.0%} | ${cost:.4f} | {percentile(lats, .5):.0f} ms | "
             f"{percentile(lats, .95):.0f} ms | {esc} | {mix} |"
         )
     notes = []

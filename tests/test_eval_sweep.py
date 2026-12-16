@@ -77,3 +77,34 @@ def test_sweep_tokens_escalates_long_first_answers_to_the_fixed_answer():
     assert "| 50.0% | 0% |" in rows["off"]
     assert "| 100.0% | 50% | $0.0035 |" in rows["50"]  # (1e-6 + 2e-6 + 4e-6) / 2 per request, x1000
     assert "| 50.0% | 0% |" in rows["100"]
+
+
+def test_wilson_interval():
+    from run_eval import wilson
+
+    lo, hi = wilson(47, 50)  # the cascade's 94% on 50 examples
+    assert round(lo, 3) == 0.838 and round(hi, 3) == 0.979
+    assert wilson(50, 50)[1] == 1.0 and wilson(50, 50)[0] > 0.9
+    assert wilson(0, 0) == (0.0, 1.0)
+
+
+def test_mcnemar_exact():
+    from run_eval import mcnemar_p
+
+    assert mcnemar_p(0, 0) == 1.0
+    assert mcnemar_p(5, 5) == 1.0
+    assert round(mcnemar_p(6, 0), 4) == 0.0312  # 2 * (1/2)^6
+    assert round(mcnemar_p(4, 0), 3) == 0.125  # four flips the same way could still be chance
+
+
+def test_compare_reports_significance():
+    from run_eval import compare
+
+    def r(id_, correct):
+        return ("cascade", id_), {"policy": "cascade", "id": id_, "ok": True, "correct": correct, "cost": 1e-6,
+                                  "latency_ms": 100.0, "trace": [], "finish_reason": "stop"}
+
+    a = dict(r(f"e{i}", i >= 8) for i in range(40))  # A misses the first 8
+    b = dict(r(f"e{i}", True) for i in range(40))
+    out = compare(a, b, ["cascade"], ("a", "b"))
+    assert "Accuracy change +20.0 pts" in out and "McNemar exact p = 0.008" in out and "unlikely to be chance" in out

@@ -242,6 +242,8 @@ def create_app(
             info["ttft_ms"] = round(res.ttft_ms, 1)
         return info
 
+    baseline = settings.models.get(settings.routing.get("baseline_model") or "")
+
     async def record(request: Request, res, run_tag: str | None, status: str = "ok", error: str | None = None,
                      exemplar: dict | None = None):
         metrics.REQUESTS.labels(res.policy, res.served_model, res.provider, status).inc()
@@ -256,6 +258,10 @@ def create_app(
         if res.cached_tokens:
             metrics.TOKENS.labels(res.served_model, "cached_input").inc(res.cached_tokens)
         metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
+        if baseline is not None:
+            # The same tokens priced at the baseline model: what routing (and the cache) saved. An estimate,
+            # since another model would have written a different number of tokens.
+            metrics.BASELINE_COST.labels(res.policy).inc(shadow_cost(baseline, res.prompt_tokens, res.completion_tokens))
         if spend is not None:
             await spend.add(getattr(request.state, "kid", "open"), res.shadow_cost_usd)
         await request.app.state.log.write(

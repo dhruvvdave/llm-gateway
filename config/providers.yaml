@@ -146,6 +146,9 @@ routing:
       model: strong
   # A key past GATEWAY_KEY_BUDGET_DOWNGRADE_AT of its daily budget has its model="auto" requests sent here.
   budget_model: local-small
+  # What savings are measured against: the cost of sending every request straight to this model
+  # (gateway_baseline_cost_usd_total, "Saved vs always strong" on the dashboard).
+  baseline_model: strong
   cascade:
     # Try cheap first; escalate if the answer looks unsure.
     steps: [fast, strong]

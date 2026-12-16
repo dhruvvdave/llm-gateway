@@ -21,6 +21,8 @@ PANELS = [
      [("sum by (model) (rate(gateway_shadow_cost_usd_total[5m])) * 3600", "{{model}}")], 12),
     ("Shadow cost per 1k requests", "stat", "currencyUSD",
      [("sum(increase(gateway_shadow_cost_usd_total[1h])) / clamp_min(sum(increase(gateway_requests_total{status=\"ok\"}[1h])), 1) * 1000", "per 1k")], 6),
+    ("Saved vs the baseline model (24 h)", "stat", "percentunit",
+     [("1 - sum(increase(gateway_shadow_cost_usd_total[24h])) / clamp_min(sum(increase(gateway_baseline_cost_usd_total[24h])), 1e-12)", "saved")], 6),
     ("Cache hit ratio", "stat", "percentunit",
      [('sum(rate(gateway_cache_total{result=~"hit|coalesced"}[5m])) / clamp_min(sum(rate(gateway_cache_total[5m])), 1e-9)', "hit ratio")], 6),
     ("Upstream errors by kind", "timeseries", "short",

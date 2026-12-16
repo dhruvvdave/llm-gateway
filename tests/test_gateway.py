@@ -663,3 +663,17 @@ def test_oversized_chunked_body_refused(env):
     r = client.post("/v1/chat/completions", content=chunks(), headers={"content-type": "application/json"})
     assert r.status_code == 413
     assert fake.calls == []
+
+
+def test_baseline_cost_counts_what_strong_would_have_cost(env):
+    client, _, _ = env
+    from gateway import metrics
+
+    def value(policy):
+        return metrics.BASELINE_COST.labels(policy)._value.get()
+
+    before = value("direct")
+    r = client.post("/v1/chat/completions", json={"model": "local-small", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.json()["x_gateway"]["shadow_cost_usd"] == 0  # local is free
+    # The fake upstream reports 100 prompt + 20 completion tokens; at strong's $0.30 / $2.50 per 1M:
+    assert value("direct") - before == pytest.approx((100 * 0.30 + 20 * 2.50) / 1e6)

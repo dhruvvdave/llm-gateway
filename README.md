@@ -118,6 +118,11 @@ can leave them out of eval results.
 Grafana is at http://localhost:3000 (dashboard **LLM Gateway**). Provider health, breaker state and quota use
 are at `GET /admin/status`; per-key usage at `GET /admin/usage`.
 
+The dashboard's **Saved vs the baseline model** stat compares what requests cost with what the same tokens
+would have cost sent straight to `routing.baseline_model` (`strong`), cache hits included. It is an estimate:
+another model would have written a different number of tokens. On the mock eval (150 examples per policy) it
+reads 0% for fixed, 91% for rules and 65% for cascade, the same as the eval's own cost columns.
+
 ### Without Docker
 
 ```bash
@@ -771,7 +776,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 206 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 207 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

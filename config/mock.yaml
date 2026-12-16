@@ -43,6 +43,9 @@ routing:
     - when: {}
       model: mock-large
   budget_model: mock-small
+  # What savings are measured against: the cost of sending every request straight to this model
+  # (gateway_baseline_cost_usd_total, "Saved vs always mock-large" on the dashboard).
+  baseline_model: mock-large
   cascade:
     # MOCK_CASCADE_FIRST=mock-reasoner tries the reasoning-model mock first instead.
     steps: ["${MOCK_CASCADE_FIRST:-mock-small}", mock-large]

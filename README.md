@@ -43,6 +43,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Quota reserve 25% (`x-priority: low` for batch) | interactive requests served by Groq in a simulated day | 96 | 191 | [Models and limits](#models-and-limits) |
 | Request coalescing | upstream calls for a 10 s burst of 1,000 requests, 80% repeats, cache on | 367 | 245 | [Coalescing](#coalescing-identical-requests) |
 | Local model concurrency limit | 504s when `local-small` gets 1.5x what the laptop can generate | 95 of 245 | 0 (108 overflowed to Groq) | [Local model](#a-local-model-that-is-already-busy) |
+| Request log group commit | rows/s written, 50 concurrent writers | 3,361 | 48,011 | [Request log](#request-log-writes) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -544,6 +545,23 @@ Everything on at once (streaming, Redis with 2 worker processes, tracing to Temp
 50 users for 60 s, cascade policy, same mock: 3,395 requests, 0 failures, p50 370 ms, p95 1,500 ms, p99 2,200 ms.
 That matches the single-feature runs above, so the features don't cost more together than apart.
 
+### Request log writes
+
+Every request writes a row to the SQLite request log when it finishes. Each row used to be its own transaction,
+synced to disk on commit, one at a time. Now rows that finish while a commit is running go into the next one
+together (a write still returns only once its row is committed), and the WAL file is synced at checkpoints
+rather than on every commit; a power cut can lose the last moments of the log but can't corrupt it.
+5,000 rows from 50 concurrent writers (`python loadtest/request_log.py`, this sandbox's disk):
+
+| | One commit per row (before) | Group commit (after) |
+|---|---|---|
+| Rows per second | 3,361 | 48,011 |
+| Wait per write p50 / p99 | 7.1 / 22.2 ms | 0.7 / 9.2 ms |
+
+At the gateway's own 432 req/s the old log wasn't the limit on this disk, but it was the one part of every
+request that waited for the disk, and cloud block volumes sync slower than this one. Run it with
+`--dir` on the server's disk to see there.
+
 ## Shared state across processes
 
 One Python process uses one CPU core, so using a second core (or a second machine) means a second gateway
@@ -667,7 +685,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 185 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 189 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

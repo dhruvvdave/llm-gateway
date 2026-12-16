@@ -40,6 +40,9 @@ class RequestLog:
         self._conn = sqlite3.connect(path, check_same_thread=False, timeout=10)
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # In WAL mode NORMAL syncs at checkpoints, not on every commit: a power cut can lose the last
+            # moments of the log but can't corrupt it, and that's fine for a request log.
+            self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(requests)")}
         if "ttft_ms" not in cols:  # databases created before streaming
@@ -49,17 +52,38 @@ class RequestLog:
         self._conn.executescript(INDEXES)
         self._conn.commit()
         self._lock = asyncio.Lock()
+        self._pending: list[dict] = []
+        self._batch: asyncio.Future | None = None
 
     async def write(self, **row) -> None:
+        """Returns once the row is committed. Rows written while a commit is running go in the next one
+        together (group commit): one transaction per batch instead of one per request."""
         row.setdefault("ts", time.time())
-        cols = ", ".join(row)
-        marks = ", ".join("?" for _ in row)
-        async with self._lock:
-            await asyncio.to_thread(self._insert, f"INSERT INTO requests ({cols}) VALUES ({marks})", tuple(row.values()))
+        self._pending.append(row)
+        if self._batch is None:
+            self._batch = asyncio.get_running_loop().create_future()
+            asyncio.get_running_loop().create_task(self._flush())
+        await asyncio.shield(self._batch)  # a client that goes away doesn't cancel everyone's commit
 
-    def _insert(self, sql: str, values: tuple) -> None:
-        self._conn.execute(sql, values)
-        self._conn.commit()
+    async def _flush(self) -> None:
+        async with self._lock:  # one commit at a time; whatever arrives meanwhile waits for the next
+            rows, self._pending = self._pending, []
+            batch, self._batch = self._batch, None
+            try:
+                await asyncio.to_thread(self._insert_many, rows)
+            except Exception as e:  # noqa: BLE001 - every writer in the batch gets the error
+                batch.set_exception(e)
+            else:
+                batch.set_result(None)
+
+    def _insert_many(self, rows: list[dict]) -> None:
+        groups: dict[tuple, list[tuple]] = {}
+        for row in rows:
+            groups.setdefault(tuple(row), []).append(tuple(row.values()))
+        with self._conn:  # one transaction
+            for cols, values in groups.items():
+                marks = ", ".join("?" for _ in cols)
+                self._conn.executemany(f"INSERT INTO requests ({', '.join(cols)}) VALUES ({marks})", values)
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         self._conn.row_factory = sqlite3.Row

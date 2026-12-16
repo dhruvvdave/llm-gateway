@@ -333,3 +333,12 @@ async def test_concurrent_acquires_never_overshoot(redis_replicas):
     qa, qb = a.quota("p", 5, None, None), b.quota("p", 5, None, None)
     results = await asyncio.gather(*[(qa if i % 2 else qb).acquire(1) for i in range(20)])
     assert sum(results) == 5
+
+
+async def test_low_priority_share_of_quota(state):
+    st, _ = state
+    q = st.quota("p", rpm=None, rpd=4, tpm=None, tpd=None)
+    assert await q.acquire(1, share=0.5) and await q.acquire(1, share=0.5)
+    assert not await q.acquire(1, share=0.5)  # low priority gets half of the 4
+    assert await q.acquire(1) and await q.acquire(1)  # the reserved half is still there for everyone else
+    assert not await q.acquire(1)

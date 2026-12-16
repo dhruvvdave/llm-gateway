@@ -16,6 +16,10 @@ MINUTE = 60.0
 DAY = 86_400.0
 
 
+def scaled(limit: int | None, share: float) -> int | None:
+    return None if limit is None else int(limit * share)
+
+
 @dataclass
 class QuotaTracker:
     rpm: int | None = None
@@ -56,18 +60,20 @@ class QuotaTracker:
         self._day_buckets[minute] = self._day_buckets.get(minute, 0) + tokens
         self._day_total += tokens
 
-    def has_room(self, tokens: int) -> bool:
+    def has_room(self, tokens: int, share: float = 1.0) -> bool:
+        """share < 1 lets a low-priority request use only that part of each limit, leaving the rest free."""
         now = self.clock()
         if now < self.cooldown_until:
             return False
         self._trim(now)
-        if self.rpm is not None and len(self._minute) >= self.rpm:
+        rpm, rpd, tpm, tpd = (scaled(v, share) for v in (self.rpm, self.rpd, self.tpm, self.tpd))
+        if rpm is not None and len(self._minute) >= rpm:
             return False
-        if self.rpd is not None and len(self._day) >= self.rpd:
+        if rpd is not None and len(self._day) >= rpd:
             return False
-        if self.tpm is not None and self._tokens() + tokens > self.tpm:
+        if tpm is not None and self._tokens() + tokens > tpm:
             return False
-        if self.tpd is not None and self._day_total + tokens > self.tpd:
+        if tpd is not None and self._day_total + tokens > tpd:
             return False
         return True
 
@@ -77,9 +83,9 @@ class QuotaTracker:
         self._day.append(now)
         self._day_add(now, tokens)
 
-    def acquire(self, tokens: int) -> bool:
+    def acquire(self, tokens: int, share: float = 1.0) -> bool:
         """Check and count in one step, so concurrent requests can't all pass the same last slot."""
-        if not self.has_room(tokens):
+        if not self.has_room(tokens, share):
             return False
         self.record(tokens)
         return True

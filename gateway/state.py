@@ -33,7 +33,7 @@ from . import metrics
 from .breaker import CircuitBreaker, State
 from .cache import ResponseCache
 from .providers import UpstreamResult
-from .quota import MINUTE, QuotaTracker
+from .quota import MINUTE, QuotaTracker, scaled
 
 log = logging.getLogger("gateway.state")
 
@@ -70,8 +70,8 @@ class LocalQuota:
     def __init__(self, rpm: int | None, rpd: int | None, tpm: int | None, clock=time.time, tpd: int | None = None):
         self.core = QuotaTracker(rpm=rpm, rpd=rpd, tpm=tpm, tpd=tpd, clock=clock)
 
-    async def acquire(self, tokens: int) -> bool:
-        return self.core.acquire(tokens)
+    async def acquire(self, tokens: int, share: float = 1.0) -> bool:
+        return self.core.acquire(tokens, share)
 
     async def add_tokens(self, tokens: int) -> None:
         self.core.add_tokens(tokens)
@@ -441,17 +441,17 @@ class RedisQuota:
                           st.k("quota", name, "day_total")]
         self.local = st.local.quota(name, rpm, rpd, tpm, tpd)
 
-    async def acquire(self, tokens: int) -> bool:
+    async def acquire(self, tokens: int, share: float = 1.0) -> bool:
         async def remote():
             if not self.limited:
                 # Nothing to count against; only a 429 cooldown can say no. One GET, nothing stored.
                 cool = await self.st.redis.get(self.keys[2])
                 return cool is None or self.st.clock() >= float(cool)
-            limits = [-1 if v is None else v for v in (self.rpm, self.rpd, self.tpm, self.tpd)]
+            limits = [-1 if v is None else scaled(v, share) for v in (self.rpm, self.rpd, self.tpm, self.tpd)]
             args = [repr(self.st.clock()), uuid.uuid4().hex, int(tokens), *limits]
             return bool(await self.st.quota_acquire(keys=self.keys, args=args))
 
-        return await self.st.run(remote, lambda: self.local.acquire(tokens))
+        return await self.st.run(remote, lambda: self.local.acquire(tokens, share))
 
     async def add_tokens(self, tokens: int) -> None:
         if not tokens or not self.limited:

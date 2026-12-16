@@ -40,6 +40,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Redaction (`GATEWAY_REDACT`) | card numbers, emails, phones, SIN/SSN, IBANs reaching the provider | 100% | 0% of 6,000 synthetic (8 µs/msg) | [Redaction](#redacting-identifiers) |
 | Cached-prompt pricing | shadow cost error, 1,500-token system prompt, `strong` | +294% | 0% | [Prompt caching](#prompt-caching-and-shadow-cost) |
 | Cost cap per request (`x-max-cost-usd`) | requests over a $0.0005 cap, 1,000 mixed-length prompts | 726 | 0 | [Cost caps](#cost-cap-per-request) |
+| Quota reserve 25% (`x-priority: low` for batch) | interactive requests served by Groq in a simulated day | 96 | 191 | [Models and limits](#models-and-limits) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -99,7 +100,8 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
 `x-run-tag` (label in the request log), `x-cache: bypass`, `x-reasoning-budget: N` (0-4096, extra thinking room
 for reasoning models), `x-request-timeout: S` (seconds the whole request may take; 504 when it runs out),
-`x-max-cost-usd: D` (the most this request may cost at paid prices; see [Cost caps](#cost-cap-per-request)). With tracing on, every response carries `x-trace-id`.
+`x-max-cost-usd: D` (the most this request may cost at paid prices; see [Cost caps](#cost-cap-per-request)),
+`x-priority: low` (batch work such as evals; leaves each provider's reserved quota to interactive traffic). With tracing on, every response carries `x-trace-id`.
 
 Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
 can leave them out of eval results.
@@ -184,7 +186,20 @@ limit, one 420-token request every 30 s with `fast` falling back to the local mo
 | tpd on (after) | 2880 | 2880 | 476 | 0 | 2404 |
 
 Every request was served either way, but before, 1,202 of them first made a round trip to Groq just to be
-refused, adding that call's latency and counting against the key. Day tokens are counted per minute with a
+refused, adding that call's latency and counting against the key.
+
+A batch job (the eval, say) can use up a free tier's day before anyone opens the chat page. `limits.reserve`
+(`QUOTA_RESERVE`, default 0) keeps that share of each of a provider's limits away from requests sent with
+`x-priority: low`; everything else can use all of it. `run_eval.py --low-priority` sends that header. The same
+simulated day with 4 in 5 requests from a low-priority batch job and the rest interactive
+(`python loadtest/daily_tokens.py --reserve 0.25`):
+
+| Gateway | Interactive requests | Of those served by Groq |
+|---|---|---|
+| no reserve (before) | 576 | 96 (17%) |
+| reserve 25% | 576 | 191 (33%) |
+
+Groq's 200K tokens cover about 476 of these requests a day either way; the reserve decides who gets them. Day tokens are counted per minute with a
 running total, in memory and in Redis alike, so a check costs the same however many requests the day holds
 (Redis acquire p50 0.93 ms with or without `tpd`).
 
@@ -604,7 +619,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 167 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 170 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

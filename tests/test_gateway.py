@@ -593,3 +593,16 @@ def test_max_cost_covers_the_whole_cascade(env):
     gw = r.json()["x_gateway"]
     assert gw["served_model"] == "big-open" and any(t.startswith("strong:") and "cost cap" in t for t in gw["trace"])
     assert gw["shadow_cost_usd"] <= 0.00027
+
+
+def test_low_priority_leaves_the_reserve(env):
+    client, _, app = env
+    router = app.state.router
+    router.s.providers["groq"].reserve = 0.5
+    from gateway.state import LocalState
+    router.quotas["groq"] = LocalState().quota("groq", None, 4, None)
+    low = {"x-priority": "low"}
+    served = [ask(client, f"l{i}", model="fast", headers=low).json()["x_gateway"]["served_model"] for i in range(3)]
+    assert served == ["fast", "fast", "local-small"]  # the third low request is kept off Groq's reserve
+    assert ask(client, "n", model="fast").json()["x_gateway"]["served_model"] == "fast"
+    assert ask(client, "bad", headers={"x-priority": "urgent"}).status_code == 400

@@ -6,6 +6,8 @@ like the gateway's) and answers 429 once it is used up. Requests for `fast` arri
 gateway's `tpd` limit off (as before) and on.
 
     python loadtest/daily_tokens.py                    # one request every 30 s, ~420 tokens each
+    python loadtest/daily_tokens.py --reserve 0.25     # 4 in 5 requests are a low-priority batch job: does
+                                                       # interactive traffic still reach Groq late in the day?
 
 What it counts: calls Groq answered with 429 (wasted round trips, each one adds latency to a request and
 a strike against the key), requests that still reached Groq's paid-for-nothing quota, and requests served.
@@ -75,7 +77,7 @@ class FakeGroq:
         return httpx.Response(200, json=completion(self.pt, self.ct))
 
 
-async def simulate(track_tpd: bool, args) -> dict:
+async def simulate(track_tpd: bool, args, reserve: float | None = None) -> dict:
     os.environ.setdefault("GROQ_API_KEY", "sim")
     os.environ.setdefault("OLLAMA_BASE_URL", "http://ollama.local/v1")
     settings = load_settings(ROOT / "config/providers.yaml")
@@ -84,6 +86,8 @@ async def simulate(track_tpd: bool, args) -> dict:
     limits["rpd"] = None  # isolate the token limit (the request limit is tracked either way)
     if not track_tpd:
         limits.pop("tpd", None)
+    if reserve is not None:
+        settings.providers["groq"].reserve = reserve
     clock = Clock()
     groq = FakeGroq(clock, args.groq_tpd, args.retry_after, args.prompt_tokens, args.completion_tokens)
     client = httpx.AsyncClient(transport=httpx.MockTransport(groq.handler))
@@ -94,18 +98,25 @@ async def simulate(track_tpd: bool, args) -> dict:
     router = Router(settings, ProviderClient(client), state=LocalState(clock), sleep=no_sleep)
     content = "x" * (args.prompt_tokens * 4)  # the gateway estimates 4 characters per token
     served = failed = 0
+    interactive = interactive_groq = 0
     n = int(DAY / args.every)
-    for _ in range(n):
+    for i in range(n):
+        low = reserve is not None and i % 5 != 0  # with a reserve: 4 in 5 requests come from a batch job
         try:
-            await router.route({"model": "fast", "messages": [{"role": "user", "content": content}],
-                                "max_tokens": args.completion_tokens}, use_cache=False)
+            res = await router.route({"model": "fast", "messages": [{"role": "user", "content": content}],
+                                      "max_tokens": args.completion_tokens}, use_cache=False,
+                                     priority="low" if low else None)
             served += 1
+            if reserve is not None and not low:
+                interactive += 1
+                interactive_groq += res.provider == "groq"
         except NoRouteError:
             failed += 1
         clock.t += args.every
     await client.aclose()
     return {"requests": n, "served": served, "failed": failed, "groq_served": groq.served,
-            "groq_429": groq.rejected, "fallback_served": groq.local}
+            "groq_429": groq.rejected, "fallback_served": groq.local, "interactive": interactive,
+            "interactive_groq": interactive_groq}
 
 
 async def main() -> None:
@@ -116,7 +127,18 @@ async def main() -> None:
     p.add_argument("--groq-tpd", type=int, default=200_000, help="what the fake Groq allows per day")
     p.add_argument("--retry-after", type=float, default=60, help="Retry-After on Groq's 429 (seconds)")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--reserve", type=float, default=None,
+                   help="compare no reserve with this share of Groq's limits kept from low-priority requests")
     args = p.parse_args()
+    if args.reserve is not None:
+        rows = {"no reserve (before)": await simulate(True, args, 0.0),
+                f"reserve {args.reserve:.0%}": await simulate(True, args, args.reserve)}
+        print("| Gateway | Interactive requests | Of those served by Groq | Groq 429s |")
+        print("|---|---|---|---|")
+        for name, r in rows.items():
+            print(f"| {name} | {r['interactive']} | {r['interactive_groq']} "
+                  f"({r['interactive_groq'] / r['interactive']:.0%}) | {r['groq_429']} |")
+        return
     rows = {"tpd off (before)": await simulate(False, args), "tpd on (after)": await simulate(True, args)}
     if args.json:
         print(json.dumps(rows, indent=2))

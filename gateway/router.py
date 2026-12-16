@@ -197,9 +197,9 @@ class Router:
     async def route(
         self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
         stream: bool = False, reasoning_budget: int | None = None, deadline_s: float | None = None,
-        max_cost_usd: float | None = None,
+        max_cost_usd: float | None = None, priority: str | None = None,
     ) -> RouteResult:
-        """Route a request. deadline_s: seconds the whole request may take (default: reliability.deadline_s).
+        """Route a request. priority "low": may use only (1 - reserve) of each provider's limits. deadline_s: seconds the whole request may take (default: reliability.deadline_s).
         max_cost_usd: skip any model whose worst-case shadow cost for this request is above it.
  With stream=True the result carries an open upstream stream, except for the
         cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
@@ -207,7 +207,7 @@ class Router:
             set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
             try:
                 res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget, deadline_s,
-                                        max_cost_usd)
+                                        max_cost_usd, priority)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -227,6 +227,7 @@ class Router:
     async def _route(
         self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool,
         reasoning_budget: int | None = None, deadline_s: float | None = None, max_cost_usd: float | None = None,
+        priority: str | None = None,
     ) -> RouteResult:
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
@@ -238,6 +239,8 @@ class Router:
             payload["_reasoning_budget"] = reasoning_budget
         if max_cost_usd is not None:
             payload["_max_cost"] = max_cost_usd
+        if priority == "low":
+            payload["_priority"] = "low"
         if deadline_s := deadline_s or self.deadline_s:
             payload["_deadline"] = self.clock() + deadline_s
             event("request.deadline", seconds=deadline_s)
@@ -511,7 +514,8 @@ class Router:
                     await breaker.release()
                     break  # the outer loop reports the deadline
                 timeout = provider.timeout_s if left is None else min(provider.timeout_s, left)
-                if not await quota.acquire(reserve):
+                share = 1.0 - provider.reserve if payload.get("_priority") == "low" else 1.0
+                if not await quota.acquire(reserve, share):
                     metrics.QUOTA_SKIPS.labels(provider.name).inc()
                     errors.append(f"{name}: {provider.name} near quota")
                     await breaker.release()  # free a half-open probe slot we won't use

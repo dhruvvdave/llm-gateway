@@ -23,6 +23,8 @@ providers:
       rpd: 1000
       tpm: 8000
       tpd: 200000                # tokens per day; the gateway routes around Groq before it runs out
+      # Share of each limit kept from x-priority: low requests (evals, batch jobs) for interactive use.
+      reserve: ${QUOTA_RESERVE:-0}
 
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai
@@ -32,6 +34,7 @@ providers:
       rpm: 10
       rpd: 250
       tpm: 250000
+      reserve: ${QUOTA_RESERVE:-0}
 
   openrouter:
     base_url: https://openrouter.ai/api/v1

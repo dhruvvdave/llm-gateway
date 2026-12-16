@@ -377,6 +377,8 @@ def main() -> None:
     ap.add_argument("--refresh", nargs="*", default=[], metavar="POLICY",
                     help="re-send examples already cached for these policies (e.g. to record confidences)")
     ap.add_argument("--max-tokens", type=int, default=40)
+    ap.add_argument("--low-priority", action="store_true",
+                    help="send x-priority: low, so the run leaves each provider's reserved quota (QUOTA_RESERVE) free")
     ap.add_argument("--reasoning-budget", type=int, default=None, metavar="N",
                     help="extra max_tokens room for reasoning models' hidden thinking (x-reasoning-budget); "
                          "default: what the gateway's config says. Use its own --cache file.")
@@ -434,7 +436,7 @@ def main() -> None:
                             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
                         },
                         headers={"x-routing-policy": policy, "x-task": "classify", "x-run-tag": f"eval-{policy}",
-                                 "x-cache": "bypass"},
+                                 "x-cache": "bypass", **({"x-priority": "low"} if args.low_priority else {})},
                     )
                     sent += 1
                     if resp.status_code != 200:

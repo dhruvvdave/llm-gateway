@@ -16,6 +16,7 @@ Headers the gateway understands:
     x-cache: bypass   skip the response cache (evals use this so policies don't share answers)
     x-request-timeout: seconds the whole request may take (0 < s <= 600); 504 if it runs out
     x-max-cost-usd:   the most this request may cost at paid prices; models that could cost more are skipped
+    x-priority: low   batch work (evals): leaves each provider's reserved share of quota to interactive traffic
 """
 
 from __future__ import annotations
@@ -250,7 +251,10 @@ def create_app(
         x_reasoning_budget: str | None = Header(default=None),
         x_request_timeout: str | None = Header(default=None),
         x_max_cost_usd: str | None = Header(default=None),
+        x_priority: str | None = Header(default=None),
     ):
+        if x_priority is not None and x_priority not in ("low", "normal"):
+            return openai_error(400, "x-priority must be low or normal", "invalid_request_error")
         max_cost = None
         if x_max_cost_usd is not None:
             try:
@@ -302,7 +306,7 @@ def create_app(
         try:
             res = await router.route(
                 payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream,
-                reasoning_budget=budget, deadline_s=deadline, max_cost_usd=max_cost,
+                reasoning_budget=budget, deadline_s=deadline, max_cost_usd=max_cost, priority=x_priority,
             )
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")

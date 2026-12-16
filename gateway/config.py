@@ -31,6 +31,9 @@ class ProviderConfig:
     api_key_env: str | None
     timeout_s: float = 30
     limits: dict[str, int] = field(default_factory=dict)
+    # Share of every limit kept back from low-priority requests (x-priority: low, e.g. eval or batch jobs),
+    # so interactive traffic still has quota when a batch has used its part. 0 = no reserve.
+    reserve: float = 0.0
 
     @property
     def api_key(self) -> str | None:
@@ -122,7 +125,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
             base_url=p["base_url"].rstrip("/"),
             api_key_env=p.get("api_key_env"),
             timeout_s=float(p.get("timeout_s", 30)),
-            limits=p.get("limits") or {},
+            limits={k: v for k, v in (p.get("limits") or {}).items() if k != "reserve"},
+            reserve=float((p.get("limits") or {}).get("reserve", 0) or 0),
         )
         for name, p in raw["providers"].items()
     }
@@ -146,6 +150,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
         )
         for name, m in raw["models"].items()
     }
+    for p in providers.values():
+        if not 0 <= p.reserve < 1:
+            raise ValueError(f"provider {p.name!r}: limits.reserve must be from 0 to below 1, got {p.reserve}")
     for m in models.values():
         if m.provider not in providers:
             raise ValueError(f"model {m.name!r} uses unknown provider {m.provider!r}")

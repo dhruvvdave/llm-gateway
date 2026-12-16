@@ -63,6 +63,7 @@ def create_app(
     auth.validate()
     state = state or make_state()
     authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
+    spend = state.spend() if auth.daily_budget_usd > 0 else None
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
     tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
@@ -99,6 +100,7 @@ def create_app(
         return response
 
     async def require_key(request: Request, call_next):
+        request.state.kid = "open"  # without keys, every client shares one budget
         if auth.enabled and request.url.path.startswith(PROTECTED_PREFIXES):
             kid = authenticator.check_key(
                 key_from_headers(request.headers.get("authorization"), request.headers.get("x-api-key"))
@@ -113,6 +115,17 @@ def create_app(
                 resp = openai_error(429, "rate limit for this API key reached; slow down", "rate_limit_error")
                 resp.headers["retry-after"] = str(int(wait) + 1)
                 return resp
+            request.state.kid = kid
+        if spend is not None and request.url.path == "/v1/chat/completions":
+            spent = await spend.spent(request.state.kid)
+            if spent >= auth.daily_budget_usd:
+                metrics.CLIENT_OVER_BUDGET.inc()
+                resp = openai_error(
+                    429, f"daily budget for this API key reached (${auth.daily_budget_usd:g} at paid prices); "
+                         "it resets at 00:00 UTC", "budget_exceeded")
+                resp.headers["retry-after"] = str(int(spend.seconds_to_reset()) + 1)
+                return resp
+            request.state.budget_left = auth.daily_budget_usd - spent
         return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
@@ -190,6 +203,8 @@ def create_app(
         metrics.TOKENS.labels(res.served_model, "input").inc(res.prompt_tokens)
         metrics.TOKENS.labels(res.served_model, "output").inc(res.completion_tokens)
         metrics.SHADOW_COST.labels(res.served_model).inc(res.shadow_cost_usd)
+        if spend is not None:
+            await spend.add(getattr(request.state, "kid", "open"), res.shadow_cost_usd)
         await request.app.state.log.write(
             policy=res.policy, requested_model=res.requested_model, served_model=res.served_model,
             provider=res.provider, status=status, attempts=res.attempts, cache_hit=int(res.cache_hit),
@@ -243,6 +258,10 @@ def create_app(
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
         headers = {"x-gateway-model": res.served_model, "x-gateway-policy": res.policy}
+        if (left := getattr(request.state, "budget_left", None)) is not None:
+            # What was left before this request; a stream's cost is only known at its end.
+            left -= 0 if req.stream else res.shadow_cost_usd
+            headers["x-gateway-budget-remaining-usd"] = f"{max(0.0, left):.6f}"
         if req.stream:
             if res.stream is not None:
                 gen = relay_stream(request, res, x_run_tag, payload["messages"])

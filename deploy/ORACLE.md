@@ -287,6 +287,8 @@ docker compose -f docker-compose.prod.yml --profile local-model --profile monito
   then run the start command again. Old keys stop working immediately.
 - **Rate limit**: 20 chat requests per minute per key by default. Set `GATEWAY_RATE_LIMIT_RPM` in `.env`
   to change it. This protects the free-tier quotas behind the gateway if a key leaks.
+- **Daily budget**: set `GATEWAY_KEY_DAILY_BUDGET_USD` in `.env` (e.g. `0.05`) to cap what each key can spend
+  per day, counted at paid prices. A key over budget gets a 429 until midnight UTC (7 PM Toronto in winter).
 - **Redis** comes up with the gateway and holds the rate limits, provider quotas, breakers and cache, so
   they survive a gateway restart (today's free-tier counts included). It uses about 6 MB of RAM, isn't
   reachable from outside, and if it stops the gateway keeps working on in-memory state.

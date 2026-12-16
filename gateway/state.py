@@ -1,9 +1,10 @@
-"""Shared state: per-key rate limits, provider quotas, circuit breakers and the response cache.
+"""Shared state: per-key rate limits and spend, provider quotas, circuit breakers and the response cache.
 
 With REDIS_URL unset, all of it lives in this process (fine for one gateway process). With REDIS_URL set,
 it lives in Redis, so every replica or worker process sees the same counts:
 
     - a client's 20 requests/minute are 20 across all replicas, not 20 per replica;
+    - so is a key's daily spend budget;
     - a free tier's 30 rpm is shared, so N replicas don't send N x 30 and collect 429s;
     - one replica seeing a provider fail opens the breaker for all of them;
     - a cached answer is served by whichever replica gets the repeat request;
@@ -36,6 +37,7 @@ from .quota import MINUTE, QuotaTracker
 
 log = logging.getLogger("gateway.state")
 
+DAY_S = 86_400
 RETRY_REDIS_AFTER_S = 5.0  # after a Redis error, use local state this long before trying Redis again
 PROBE_LEASE_S = 60.0  # a half-open probe slot frees itself after this, even if its replica died mid-call
 
@@ -103,6 +105,34 @@ class LocalRateLimiter:
         return 0.0
 
 
+def utc_day(now: float) -> int:
+    """Days since the epoch, UTC: spend budgets reset at 00:00 UTC."""
+    return int(now // DAY_S)
+
+
+class LocalSpend:
+    """Shadow dollars spent per key per UTC day."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self._spent: dict[tuple[str, int], float] = {}
+
+    async def spent(self, kid: str) -> float:
+        return self._spent.get((kid, utc_day(self.clock())), 0.0)
+
+    async def add(self, kid: str, usd: float) -> None:
+        if usd <= 0:
+            return
+        day = utc_day(self.clock())
+        for k in [k for k in self._spent if k[1] < day]:  # forget past days
+            del self._spent[k]
+        self._spent[(kid, day)] = self._spent.get((kid, day), 0.0) + usd
+
+    def seconds_to_reset(self) -> float:
+        now = self.clock()
+        return (utc_day(now) + 1) * DAY_S - now
+
+
 class LocalCache:
     def __init__(self, ttl_s: float, max_entries: int):
         self.core = ResponseCache(ttl_s, max_entries)
@@ -134,6 +164,9 @@ class LocalState:
 
     def cache(self, ttl_s: float, max_entries: int) -> LocalCache:
         return LocalCache(ttl_s, max_entries)
+
+    def spend(self) -> LocalSpend:
+        return LocalSpend(clock=self.clock or time.time)
 
     async def status(self) -> dict:
         return {"backend": self.backend}
@@ -323,6 +356,9 @@ class RedisState:
     def cache(self, ttl_s: float, max_entries: int) -> RedisCache:
         return RedisCache(self, ttl_s, max_entries)
 
+    def spend(self) -> RedisSpend:
+        return RedisSpend(self)
+
     async def status(self) -> dict:
         try:
             await self.redis.ping()
@@ -498,6 +534,40 @@ class RedisCache:
             await self.st.redis.set(self.st.k("cache", key), raw, px=int(self.ttl_s * 1000))
 
         await self.st.run(remote, lambda: self.local.put(key, value))
+
+
+class RedisSpend:
+    """One float per key per UTC day (INCRBYFLOAT), kept two days."""
+
+    def __init__(self, st: RedisState):
+        self.st = st
+        self.local = st.local.spend()
+
+    def _key(self, kid: str) -> str:
+        return self.st.k("spend", kid, str(utc_day(self.st.clock())))
+
+    async def spent(self, kid: str) -> float:
+        async def remote():
+            return float(await self.st.redis.get(self._key(kid)) or 0.0)
+
+        return await self.st.run(remote, lambda: self.local.spent(kid))
+
+    async def add(self, kid: str, usd: float) -> None:
+        if usd <= 0:
+            return
+
+        async def remote():
+            key = self._key(kid)
+            async with self.st.redis.pipeline(transaction=True) as p:
+                p.incrbyfloat(key, usd)
+                p.expire(key, 2 * DAY_S)
+                await p.execute()
+
+        await self.st.run(remote, lambda: self.local.add(kid, usd))
+
+    def seconds_to_reset(self) -> float:
+        now = self.st.clock()
+        return (utc_day(now) + 1) * DAY_S - now
 
 
 def make_state(url: str | None = None, prefix: str | None = None) -> LocalState | RedisState:

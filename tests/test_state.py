@@ -167,6 +167,20 @@ async def test_unlimited_quota_still_honours_cooldown(state):
     assert await q.acquire(1)
 
 
+async def test_spend_per_key_per_utc_day(state):
+    st, clock = state
+    clock.t = 86_400 * 20_000 + 100
+    sp = st.spend()
+    await sp.add("a", 0.25)
+    await sp.add("a", 0.5)
+    await sp.add("b", 1.0)
+    await sp.add("a", 0.0)
+    assert await sp.spent("a") == pytest.approx(0.75) and await sp.spent("b") == pytest.approx(1.0)
+    assert sp.seconds_to_reset() == pytest.approx(86_300)
+    clock.t += 86_300
+    assert await sp.spent("a") == 0.0
+
+
 async def test_rate_limiter_window(state):
     st, clock = state
     rl = st.rate_limiter(2)

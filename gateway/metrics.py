@@ -46,6 +46,7 @@ HEDGES = Counter(
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")
+CLIENT_OVER_BUDGET = Counter("gateway_client_over_budget_total", "Requests refused by the per-key daily budget")
 STATE_FALLBACKS = Counter(
     "gateway_state_fallbacks_total", "Redis calls that failed, so in-process state was used instead"
 )

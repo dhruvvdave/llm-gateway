@@ -33,6 +33,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Tracing found a wasted backoff | failover from a dead provider | 1.75 s | 0.75 s | [Tracing](#tracing) |
 | Daily token limit tracked | 429s from Groq in a simulated day past its 200K tokens | 1,202 | 0 | [Models and limits](#models-and-limits) |
 | Hedged requests (mock, 2% of calls stall 3 s) | p99 latency, hedge after 650 ms | 3,220 ms | 1,025 ms (+7.7% calls) | [Hedged requests](#hedged-requests) |
+| Per-key daily budget | shadow $ one key spent in 1,000 requests, $0.01 budget | $0.0803 | $0.0116 | [Daily budgets](#daily-budgets-per-key) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -122,6 +123,29 @@ can't drain the free tiers behind the gateway. `/health`, `/metrics` and the UI'
 the gateway refusing to start without keys, `/metrics` blocked from outside, Grafana and Prometheus on
 localhost only (with a password). [`deploy/ORACLE.md`](deploy/ORACLE.md) walks through putting it on Oracle
 Cloud's free tier step by step, including a 1 GB fallback without the local model or Grafana.
+
+### Daily budgets per key
+
+`GATEWAY_KEY_DAILY_BUDGET_USD` gives every key a daily allowance in shadow dollars (what its requests would
+have cost at paid prices). A key that has used it up gets 429 `budget_exceeded`, with `Retry-After` pointing
+at 00:00 UTC, when budgets reset. Responses carry `x-gateway-budget-remaining-usd`. Without keys, all clients
+share one budget. Cache hits are free. With `REDIS_URL` set, every process shares the count.
+
+The rate limit caps how often a key can ask; the budget caps how much it can spend, which matters because one
+request to `strong` costs as much as ten to `fast`. A demo key with a $0.05 budget can be used all day without
+draining the free tiers behind it.
+
+A request is let in while the key is under budget and charged when it finishes, so the requests already
+running when the budget runs out still finish. One key, 1,000 requests to the mock's large model, 20 at a time
+(`python loadtest/budget.py`):
+
+| Budget | Requests served | Refused | Shadow $ spent by the key |
+|---|---|---|---|
+| none (before) | 1,000 | 0 | $0.0803 |
+| $0.01 | 144 | 856 | $0.0116 (+15.6%) |
+
+The overshoot is the 20 requests that were already running, so it is at most one request's cost times the
+key's concurrency.
 
 ## Models and limits
 
@@ -447,7 +471,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 107 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 116 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -462,7 +486,8 @@ mock_provider/   fake OpenAI-compatible provider with latency / error / rate-lim
 config/          providers.yaml (real), mock.yaml (load tests and dry runs)
 evals/           synthetic dataset generator, eval runner
 loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across
-                 processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency)
+                 processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency),
+                 budget.py (per-key budget under load)
 deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```

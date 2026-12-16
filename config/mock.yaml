@@ -7,6 +7,13 @@ providers:
     api_key_env: null
     timeout_s: 10
     limits: {}
+  # The same mock server under a second name, so mock-reasoner has its own breaker and quota cooldown,
+  # like fast (Groq) does in the real config.
+  mock-fast:
+    base_url: ${MOCK_BASE_URL:-http://mock:9000/v1}
+    api_key_env: null
+    timeout_s: 10
+    limits: {}
 
 models:
   mock-small:
@@ -22,7 +29,7 @@ models:
   # Acts like gpt-oss on Groq: spends hidden reasoning tokens out of max_tokens first, so a small cap
   # leaves no answer (finish_reason "length"). Priced like the real fast tier.
   mock-reasoner:
-    provider: mock
+    provider: mock-fast
     upstream: mock-reasoner
     tier: 1
     price: {input: 0.17, output: 0.36}
@@ -31,7 +38,7 @@ models:
 fallbacks:
   mock-small: [mock-large]
   mock-large: [mock-small]
-  mock-reasoner: [mock-large]
+  mock-reasoner: [mock-small, mock-large]   # like fast: [local-small, ...]: the first fallback is weaker
 
 routing:
   default_policy: ${ROUTING_POLICY:-cascade}
@@ -50,6 +57,7 @@ routing:
     # MOCK_CASCADE_FIRST=mock-reasoner tries the reasoning-model mock first instead.
     steps: ["${MOCK_CASCADE_FIRST:-mock-small}", mock-large]
     min_confidence: 0.7
+    trust_weaker_fallback: ${MOCK_TRUST_WEAKER_FALLBACK:-false}
 
 reliability:
   retries: 2

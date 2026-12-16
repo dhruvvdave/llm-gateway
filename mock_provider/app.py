@@ -9,6 +9,8 @@ Behaviour is set by environment variables and can be changed at runtime with POS
     MOCK_RATE_LIMIT_RPS requests/second before returning 429 (default 0 = unlimited)
     MOCK_STALL_RATE     fraction of requests that stall, like a free tier queueing a request (default 0)
     MOCK_STALL_MS       how long a stalled request waits on top of its latency (default 3000)
+    MOCK_REASONER_429_RATE  fraction of mock-reasoner requests that get a 429 (Retry-After 1), like a free
+                        tier out of quota, so its fallback chain gets used (default 0)
 
 With "stream": true it streams the answer as SSE chunks: the first token arrives after about a quarter of
 the latency (prefill), the rest is spread over the remainder (decode), so time to first token is measurable.
@@ -44,6 +46,7 @@ CONFIG = {
     "rate_limit_rps": float(os.environ.get("MOCK_RATE_LIMIT_RPS", "0")),
     "stall_rate": float(os.environ.get("MOCK_STALL_RATE", "0")),
     "stall_ms": float(os.environ.get("MOCK_STALL_MS", "3000")),
+    "reasoner_429_rate": float(os.environ.get("MOCK_REASONER_429_RATE", "0")),
 }
 QUALITY = {"mock-small": 0.70, "mock-large": 0.93, "mock-reasoner": 0.90}  # chance of the right answer
 REASONING = {"mock-reasoner": (20, 0.5)}  # median hidden reasoning tokens, log-normal spread
@@ -82,6 +85,10 @@ async def chat(request: Request):
         if len(_recent) >= CONFIG["rate_limit_rps"]:
             return JSONResponse({"error": {"message": "rate limited"}}, status_code=429, headers={"retry-after": "1"})
         _recent.append(now)
+
+    if model == "mock-reasoner" and random.random() < CONFIG["reasoner_429_rate"]:
+        return JSONResponse({"error": {"message": "rate limited (tokens per day)"}}, status_code=429,
+                            headers={"retry-after": "1"})
 
     delay = random.lognormvariate(0, CONFIG["latency_sigma"]) * CONFIG["latency_ms"] / 1000
     if model == "mock-large":

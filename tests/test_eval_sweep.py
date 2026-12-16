@@ -108,3 +108,39 @@ def test_compare_reports_significance():
     b = dict(r(f"e{i}", True) for i in range(40))
     out = compare(a, b, ["cascade"], ("a", "b"))
     assert "Accuracy change +20.0 pts" in out and "McNemar exact p = 0.008" in out and "unlikely to be chance" in out
+
+
+def test_compare_shows_fallbacks_and_unknown_cutoffs_for_older_rows():
+    from run_eval import compare, report
+
+    def r(id_, correct, trace, **extra):
+        return ("cascade", id_), {"policy": "cascade", "id": id_, "ok": True, "correct": correct, "cost": 1e-6,
+                                  "latency_ms": 100.0, "trace": trace, "finish_reason": "stop",
+                                  "served_model": trace[-1].split(":")[1] if trace else "fast", **extra}
+
+    escalated_old = ["served:fast", "cascade:fast:confidence=0.00", "served:strong", "cascade:strong:confidence=0.9"]
+    fell_back = ["fast: groq near quota", "served:local-small", "cascade:local-small:confidence=0.95"]
+    a = dict([r("x", True, escalated_old), r("y", True, ["served:fast", "cascade:fast:confidence=0.95"])])
+    b = dict([r("x", True, ["served:fast", "cascade:fast:confidence=0.95"], max_tokens=40),
+              r("y", False, fell_back, max_tokens=40)])
+    out = compare(a, b, ["cascade"], ("before", "after"))
+    assert "| First answer cut off by max_tokens | n/a (older rows) | 0% | - |" in out
+    assert "| A model was skipped or failed (fallback) | 0% | 50% | +50.0 pts |" in out
+    assert "fast: groq near quota (1x)" in report(b, ["cascade"])
+
+
+def test_replay_escalate_swaps_in_the_fixed_answer_for_fallback_rows():
+    from run_eval import replay_escalate
+
+    def r(policy, id_, correct, served, cost=1e-6):
+        return (policy, id_), {"policy": policy, "id": id_, "ok": True, "correct": correct, "cost": cost,
+                               "latency_ms": 100.0, "served_model": served,
+                               "trace": [f"served:{served}", f"cascade:{served}:confidence=0.95"]}
+
+    cache = dict([r("cascade", "a", True, "fast"), r("cascade", "b", False, "local-small"),
+                  r("cascade", "c", False, "local-small")])
+    fixed = dict([r("fixed", "b", True, "strong", 4e-6)])  # no fixed row for c
+    out = replay_escalate(cache, fixed, ["local-small"])
+    assert "| local-small | 2 | 0.0% |" in out
+    assert "| Accuracy | 50.0% | 100.0% | +50.0 pts |" in out  # a and b only; c can't be replayed
+    assert "1 examples had no fixed row" in out

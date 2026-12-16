@@ -466,6 +466,24 @@ tail latency fall, but every answer now rests on the cheap model. In the mock, t
 do with being right, so the cut-offs were a random safety net and losing it costs accuracy. On real data the
 cut-offs may have been catching the hard examples; the real run (and `--sweep-tokens`) will tell.
 
+**First real run (Dec 16, n=50, budget 200):** cascade accuracy fell from 94.0% to 68.0%, cost fell 58%, and
+nothing escalated. The budget wasn't the cause. On 40% of examples `fast` was skipped and its fallback chain
+served `local-small` (qwen2.5 1.5B). That model's answers claimed high confidence, so the cascade kept
+them. The cascade now escalates whenever a step is served by a weaker (lower-tier) fallback. To keep
+the old behaviour, set `cascade.trust_weaker_fallback: true`. The eval report lists why models were
+skipped, and `--replay-escalate MODEL` replays this rule on recorded rows offline:
+
+```bash
+python evals/run_eval.py --report-only --policies cascade --cache evals/results/cache-rb200.jsonl
+python evals/run_eval.py --replay-escalate local-small --cache evals/results/cache-rb200.jsonl \
+  --fixed-from evals/results/cache.jsonl
+```
+
+On the mock this rule doesn't pay off (n=300 with mock-reasoner 429ing on ~30% of calls: accuracy 94.7%
+→ 92.0%, cost +48%). The mock's small model gives low confidence when it's wrong, so the cascade already
+escalated those answers. The real local-small gives no such signal, so the replay on real rows is the
+measurement that counts.
+
 ### Pipeline check against the mock provider
 
 These numbers come from the **mock** provider (mock-small is right ~70% of the time, mock-large ~93%), so they
@@ -779,7 +797,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 207 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 211 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

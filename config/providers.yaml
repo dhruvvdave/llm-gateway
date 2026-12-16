@@ -157,6 +157,9 @@ routing:
     # usually means a hard example. Only useful with fast's reasoning_budget on. Off (empty) by default;
     # pick N with `python evals/run_eval.py --sweep-tokens` first.
     escalate_above_tokens: ${CASCADE_ESCALATE_ABOVE_TOKENS:-}
+    # If fast is out of quota and its fallback chain serves a weaker model (local-small), don't keep that
+    # answer: escalate. A Dec 2026 eval run got 40% of its answers from local-small this way.
+    trust_weaker_fallback: false
 
 reliability:
   retries: 2

@@ -677,3 +677,25 @@ def test_baseline_cost_counts_what_strong_would_have_cost(env):
     assert r.json()["x_gateway"]["shadow_cost_usd"] == 0  # local is free
     # The fake upstream reports 100 prompt + 20 completion tokens; at strong's $0.30 / $2.50 per 1M:
     assert value("direct") - before == pytest.approx((100 * 0.30 + 20 * 2.50) / 1e6)
+
+
+def test_cascade_escalates_past_a_weaker_fallback(env):
+    client, fake, _ = env
+    sure = completion('{"category": "rent", "confidence": 0.95}')
+    fake.set("api.groq.com", lambda b: httpx.Response(429, text="tokens per day", headers={"retry-after": "60"}))
+    fake.set("ollama.local", lambda b: httpx.Response(200, json=sure))
+    fake.set("generativelanguage.googleapis.com", lambda b: httpx.Response(200, json=sure))
+    r = ask(client, "RENT", headers={"x-routing-policy": "cascade"})
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "strong"
+    assert "weaker_fallback:local-small<fast" in gw["trace"]
+
+
+def test_cascade_can_be_told_to_trust_a_weaker_fallback(env):
+    client, fake, app = env
+    app.state.router.s.routing["cascade"]["trust_weaker_fallback"] = True
+    sure = completion('{"category": "rent", "confidence": 0.95}')
+    fake.set("api.groq.com", lambda b: httpx.Response(429, text="tokens per day", headers={"retry-after": "60"}))
+    fake.set("ollama.local", lambda b: httpx.Response(200, json=sure))
+    r = ask(client, "RENT 2", headers={"x-routing-policy": "cascade"})
+    assert r.json()["x_gateway"]["served_model"] == "local-small"

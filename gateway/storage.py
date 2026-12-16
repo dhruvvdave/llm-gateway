@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE INDEX IF NOT EXISTS idx_requests_run ON requests(run_tag);
 """
 INDEXES = "CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);"
+COLUMNS = ("ts", "policy", "requested_model", "served_model", "provider", "status", "attempts", "cache_hit",
+           "latency_ms", "ttft_ms", "prompt_tokens", "completion_tokens", "shadow_cost_usd", "run_tag", "error",
+           "key_id")
+ROW_MARKS = "(" + ", ".join("?" * len(COLUMNS)) + ")"
+ROWS_PER_INSERT = 500  # 16 columns x 500 = 8,000 bound values, under SQLite's 32,766
 
 
 class RequestLog:
@@ -60,8 +65,8 @@ class RequestLog:
         self._batch: asyncio.Future | None = None
 
     async def write(self, **row) -> None:
-        """Returns once the row is committed. Rows written while a commit is running go in the next one
-        together (group commit): one transaction per batch instead of one per request."""
+        """Returns once the row is committed. Rows written before the next commit runs (the requests that
+        finished in the same turn of the event loop) share it: one transaction per batch, not per request."""
         row.setdefault("ts", time.time())
         self._pending.append(row)
         if self._batch is None:
@@ -74,20 +79,28 @@ class RequestLog:
             rows, self._pending = self._pending, []
             batch, self._batch = self._batch, None
             try:
-                await asyncio.to_thread(self._insert_many, rows)
+                # On the event loop, not a worker thread: a batch is one statement and one commit that doesn't
+                # wait for the disk (WAL, synchronous=NORMAL), well under a millisecond, while handing it to a
+                # thread and getting the GIL back cost more than the write (end-to-end 176 -> 205 req/s).
+                self._insert_many(rows)
             except Exception as e:  # noqa: BLE001 - every writer in the batch gets the error
                 batch.set_exception(e)
             else:
                 batch.set_result(None)
 
     def _insert_many(self, rows: list[dict]) -> None:
-        groups: dict[tuple, list[tuple]] = {}
-        for row in rows:
-            groups.setdefault(tuple(row), []).append(tuple(row.values()))
+        # One multi-row INSERT rather than executemany: executemany steps SQLite once per row, letting go of
+        # the GIL each time, and getting it back from a busy event loop can take a few ms per row.
+        unknown = {k for row in rows for k in row} - set(COLUMNS)
+        if unknown:
+            raise sqlite3.OperationalError(f"table requests has no column named {min(unknown)}")
+        cols = ", ".join(COLUMNS)
         with self._conn_lock, self._conn:  # one transaction
-            for cols, values in groups.items():
-                marks = ", ".join("?" for _ in cols)
-                self._conn.executemany(f"INSERT INTO requests ({', '.join(cols)}) VALUES ({marks})", values)
+            for i in range(0, len(rows), ROWS_PER_INSERT):
+                chunk = rows[i:i + ROWS_PER_INSERT]
+                marks = ", ".join([ROW_MARKS] * len(chunk))
+                values = [row.get(c) for row in chunk for c in COLUMNS]
+                self._conn.execute(f"INSERT INTO requests ({cols}) VALUES {marks}", values)
 
     async def prune(self, before: float, batch: int = 5000) -> int:
         """Delete rows older than a time, a batch per transaction so request writes aren't held up long."""

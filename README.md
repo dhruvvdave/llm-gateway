@@ -43,7 +43,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Quota reserve 25% (`x-priority: low` for batch) | interactive requests served by Groq in a simulated day | 96 | 191 | [Models and limits](#models-and-limits) |
 | Request coalescing | upstream calls for a 10 s burst of 1,000 requests, 80% repeats, cache on | 367 | 245 | [Coalescing](#coalescing-identical-requests) |
 | Local model concurrency limit | 504s when `local-small` gets 1.5x what the laptop can generate | 95 of 245 | 0 (108 overflowed to Groq) | [Local model](#a-local-model-that-is-already-busy) |
-| Request log group commit | rows/s written, 50 concurrent writers | 3,361 | 48,011 | [Request log](#request-log-writes) |
+| Request log group commit | rows/s written, 50 concurrent writers | 2,803 | 69,706 | [Request log](#request-log-writes) |
 | Context windows | long prompts sent to the 4k local model and cut off silently, of 1,000 | 114 | 0 | [Context windows](#context-windows) |
 | Request log retention (14 days) | log file after 90 days at 10k requests/day | 96.5 MB | 16.1 MB | [Request log](#request-log-writes) |
 | Retry budget 20% | calls to a provider failing 50% of the time, per request | 1.67 | 1.19 (p95 2.42 → 1.61 s) | [Retry budget](#retry-budget) |
@@ -628,15 +628,18 @@ That matches the single-feature runs above, so the features don't cost more toge
 ### Request log writes
 
 Every request writes a row to the SQLite request log when it finishes. Each row used to be its own transaction,
-synced to disk on commit, one at a time. Now rows that finish while a commit is running go into the next one
-together (a write still returns only once its row is committed), and the WAL file is synced at checkpoints
-rather than on every commit; a power cut can lose the last moments of the log but can't corrupt it.
+synced to disk on commit, one at a time in a worker thread. Now the rows of requests that finish in the same
+turn of the event loop share one multi-row INSERT and one commit (a write still returns only once its row is
+committed), and the WAL file is synced at checkpoints rather than on every commit; a power cut can lose the
+last moments of the log but can't corrupt it. The batch is written on the event loop itself: it takes well
+under a millisecond, and handing it to a thread cost more in GIL handoffs than the write did (a first version
+that did so dropped end-to-end throughput from about 240 to 165 req/s; this one is back level with it).
 5,000 rows from 50 concurrent writers (`python loadtest/request_log.py`, this sandbox's disk):
 
 | | One commit per row (before) | Group commit (after) |
 |---|---|---|
-| Rows per second | 3,361 | 48,011 |
-| Wait per write p50 / p99 | 7.1 / 22.2 ms | 0.7 / 9.2 ms |
+| Rows per second | 2,803 | 69,706 |
+| Wait per write p50 / p99 | 8.6 / 23.9 ms | 0.35 / 7.8 ms |
 
 At the gateway's own 432 req/s the old log wasn't the limit on this disk, but it was the one part of every
 request that waited for the disk, and cloud block volumes sync slower than this one. Run it with

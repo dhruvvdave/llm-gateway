@@ -12,7 +12,12 @@ providers:
     base_url: ${OLLAMA_BASE_URL:-http://ollama:11434/v1}
     api_key_env: null            # local, no key
     timeout_s: 60
-    limits: {}                   # no quota on your own laptop
+    limits:                      # no quota on your own laptop, but it only generates so many answers at once
+      # Calls open at once (empty = no limit). Set it to Ollama's OLLAMA_NUM_PARALLEL (often 1-4 on a laptop):
+      # a request past it waits up to queue_ms for a slot, then goes down its fallback chain instead of
+      # queueing inside Ollama behind every answer ahead of it.
+      concurrency: ${OLLAMA_CONCURRENCY:-}
+      queue_ms: ${OLLAMA_QUEUE_MS:-500}
 
   groq:
     base_url: https://api.groq.com/openai/v1

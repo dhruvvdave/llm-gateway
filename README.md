@@ -42,6 +42,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Cost cap per request (`x-max-cost-usd`) | requests over a $0.0005 cap, 1,000 mixed-length prompts | 726 | 0 | [Cost caps](#cost-cap-per-request) |
 | Quota reserve 25% (`x-priority: low` for batch) | interactive requests served by Groq in a simulated day | 96 | 191 | [Models and limits](#models-and-limits) |
 | Request coalescing | upstream calls for a 10 s burst of 1,000 requests, 80% repeats, cache on | 367 | 245 | [Coalescing](#coalescing-identical-requests) |
+| Local model concurrency limit | 504s when `local-small` gets 1.5x what the laptop can generate | 95 of 245 | 0 (108 overflowed to Groq) | [Local model](#a-local-model-that-is-already-busy) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -205,6 +206,28 @@ running total, in memory and in Redis alike, so a check costs the same however m
 (Redis acquire p50 0.93 ms with or without `tpd`).
 
 Use only synthetic data. Some free tiers may train on prompts.
+
+### A local model that is already busy
+
+Ollama on a laptop generates a few answers at a time (`OLLAMA_NUM_PARALLEL`) and queues the rest, so a request
+behind a queue waits for every answer ahead of it. `limits.concurrency` caps the calls the gateway keeps open
+to a provider (`OLLAMA_CONCURRENCY`, empty = no limit); past it a request waits up to `queue_ms`
+(`OLLAMA_QUEUE_MS`, 500) for a slot, then goes down its fallback chain. A stream holds its slot until it ends.
+The limit is per gateway process.
+
+Traffic for `local-small` at 2 requests/s for 2 minutes, against a fake Ollama that generates 2 answers at a time
+in 1-2 s each (it can serve about 1.33/s), deadline 30 s (`python loadtest/local_concurrency.py`):
+
+| | No limit (before) | Limit 2 (after) |
+|---|---|---|
+| Requests | 245 | 245 |
+| Timed out (504) | 95 | 0 |
+| p50 / p95 latency of the rest | 24.7 / 29.9 s | 1.2 / 2.1 s |
+| Served locally / by Groq | 150 / 0 | 137 / 108 |
+| Shadow cost | $0 | $0.0069 |
+
+The overflow costs Groq quota (and shadow dollars), so set the limit to what the laptop really runs in
+parallel, not lower.
 
 ### Prompt caching and shadow cost
 
@@ -644,7 +667,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 176 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 185 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

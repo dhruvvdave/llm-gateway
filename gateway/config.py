@@ -34,6 +34,11 @@ class ProviderConfig:
     # Share of every limit kept back from low-priority requests (x-priority: low, e.g. eval or batch jobs),
     # so interactive traffic still has quota when a batch has used its part. 0 = no reserve.
     reserve: float = 0.0
+    # Calls open at once to this provider, per process (None = no limit), and how long a request waits
+    # for a free slot before going to the next model in its chain. For a local model that serves one or
+    # two requests at a time and queues the rest.
+    concurrency: int | None = None
+    queue_ms: float = 0.0
 
     @property
     def api_key(self) -> str | None:
@@ -125,8 +130,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
             base_url=p["base_url"].rstrip("/"),
             api_key_env=p.get("api_key_env"),
             timeout_s=float(p.get("timeout_s", 30)),
-            limits={k: v for k, v in (p.get("limits") or {}).items() if k != "reserve"},
+            limits={k: v for k, v in (p.get("limits") or {}).items() if k not in ("reserve", "concurrency", "queue_ms")},
             reserve=float((p.get("limits") or {}).get("reserve", 0) or 0),
+            concurrency=int(c) if (c := (p.get("limits") or {}).get("concurrency")) not in (None, "") else None,
+            queue_ms=float((p.get("limits") or {}).get("queue_ms") or 0),
         )
         for name, p in raw["providers"].items()
     }
@@ -151,6 +158,10 @@ def load_settings(path: str | Path | None = None) -> Settings:
         for name, m in raw["models"].items()
     }
     for p in providers.values():
+        if p.concurrency is not None and p.concurrency < 1:
+            raise ValueError(f"provider {p.name!r}: limits.concurrency must be at least 1, got {p.concurrency}")
+        if p.queue_ms < 0:
+            raise ValueError(f"provider {p.name!r}: limits.queue_ms can't be negative, got {p.queue_ms}")
         if not 0 <= p.reserve < 1:
             raise ValueError(f"provider {p.name!r}: limits.reserve must be from 0 to below 1, got {p.reserve}")
     for m in models.values():

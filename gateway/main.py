@@ -423,6 +423,8 @@ def create_app(
             raise
         finally:
             await res.stream.aclose()
+            if res.release is not None:
+                res.release()  # the provider's concurrency slot, held while it generated
             res.latency_ms = (time.perf_counter() - started) * 1000
             if usage:
                 res.prompt_tokens, res.completion_tokens = usage_tokens(usage)

@@ -360,7 +360,7 @@
     },
     {
       "id": 12,
-      "title": "Quota skips (429s avoided)",
+      "title": "Quota skips (429s avoided) and busy providers",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -381,8 +381,14 @@
       "targets": [
         {
           "expr": "sum by (provider) (increase(gateway_quota_skips_total[5m]))",
-          "legendFormat": "{{provider}}",
+          "legendFormat": "{{provider}} near quota",
           "refId": "A",
+          "exemplar": false
+        },
+        {
+          "expr": "sum by (provider) (increase(gateway_provider_busy_total[5m]))",
+          "legendFormat": "{{provider}} busy",
+          "refId": "B",
           "exemplar": false
         }
       ]

@@ -29,6 +29,7 @@ from . import metrics
 from .breaker import State
 from .cache import ResponseCache
 from .config import ModelConfig, Settings
+from .limiter import ConcurrencyLimit
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, ProviderError, UpstreamResult
 from .state import LocalState
@@ -72,6 +73,7 @@ class RouteResult:
     ttft_ms: float | None = None  # time to first token, streamed requests only
     stream: Any = None  # an open upstream httpx.Response when the request is streamed; the caller reads it
     quota_reserved: int = 0  # tokens counted against the quota when a stream opened, corrected at its end
+    release: Any = None  # a streamed result's provider slot: call when the stream ends
     cached_tokens: int = 0  # prompt tokens served from the provider's prompt cache
 
 
@@ -170,6 +172,9 @@ class Router:
         self.quotas = {
             name: state.quota(name, p.limits.get("rpm"), p.limits.get("rpd"), p.limits.get("tpm"), p.limits.get("tpd"))
             for name, p in settings.providers.items()
+        }
+        self.slots = {
+            name: ConcurrencyLimit(p.concurrency) for name, p in settings.providers.items() if p.concurrency
         }
         self._latency: dict[str, deque] = {}  # recent call latencies (ms) of models with automatic hedging
         self._hedge_ms: dict[str, tuple[int, float | None]] = {}  # model -> (samples seen, cached delay)
@@ -550,91 +555,107 @@ class Router:
             if not await breaker.allow():
                 errors.append(f"{name}: {provider.name} circuit open")
                 continue
+            slots, lease = self.slots.get(provider.name), None
+            if slots is not None:
+                left = self._left(payload)
+                wait = provider.queue_ms / 1000 if left is None else min(provider.queue_ms / 1000, left)
+                if (lease := await slots.acquire(wait)) is None:
+                    metrics.PROVIDER_BUSY.labels(provider.name).inc()
+                    errors.append(f"{name}: {provider.name} busy ({slots.limit} calls open)")
+                    await breaker.release()
+                    continue
 
             # Every attempt counts against the provider's quota when it is sent, with a worst-case token
             # estimate that is corrected once the real usage is known.
             reserve = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
-            for attempt in range(self.retries + 1):
-                left = self._left(payload)
-                if left is not None and left <= 0:
-                    await breaker.release()
-                    break  # the outer loop reports the deadline
-                timeout = provider.timeout_s if left is None else min(provider.timeout_s, left)
-                share = 1.0 - provider.reserve if payload.get("_priority") == "low" else 1.0
-                if not await quota.acquire(reserve, share):
-                    metrics.QUOTA_SKIPS.labels(provider.name).inc()
-                    errors.append(f"{name}: {provider.name} near quota")
-                    await breaker.release()  # free a half-open probe slot we won't use
-                    break
-                attempts += 1
-                t0 = time.perf_counter()
-                try:
-                    if stream:
-                        upstream = await self._attempt(provider, model, call_payload, attempt, stream=True,
-                                                       timeout=timeout)
-                    else:
-                        result = await self._attempt(provider, model, call_payload, attempt, hedge=hedge,
-                                                     timeout=timeout)
-                except asyncio.CancelledError:
-                    # The other half of a hedge won. This call says nothing about the provider's health.
-                    await asyncio.shield(breaker.release())
-                    raise
-                except ProviderError as e:
-                    metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                    kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
-                    metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
-                    errors.append(f"{name} attempt {attempt + 1}: {e}")
-                    if e.status == 429:
-                        # Don't hammer a rate-limited provider; cool it down and move to the next model.
-                        await quota.cooldown(e.retry_after or 30)
-                        event("provider.cooldown", provider=provider.name, seconds=e.retry_after or 30)
+            handed_off = False  # a stream keeps its slot until it ends
+            try:
+                for attempt in range(self.retries + 1):
+                    left = self._left(payload)
+                    if left is not None and left <= 0:
                         await breaker.release()
+                        break  # the outer loop reports the deadline
+                    timeout = provider.timeout_s if left is None else min(provider.timeout_s, left)
+                    share = 1.0 - provider.reserve if payload.get("_priority") == "low" else 1.0
+                    if not await quota.acquire(reserve, share):
+                        metrics.QUOTA_SKIPS.labels(provider.name).inc()
+                        errors.append(f"{name}: {provider.name} near quota")
+                        await breaker.release()  # free a half-open probe slot we won't use
                         break
-                    if not e.provider_fault:
-                        # The request itself was rejected; another provider may accept it, but this
-                        # one isn't broken, so the breaker doesn't count it and we don't retry it here.
-                        await breaker.release()
-                        break
-                    if e.is_timeout and timeout < provider.timeout_s:
-                        # Cut short by the request's deadline, not the provider's own timeout: that says
-                        # little about the provider's health, so the breaker doesn't count it.
-                        await breaker.release()
-                        break
-                    if e.is_timeout:
-                        # A slow provider is likely to be slow again: count it against the breaker and
-                        # move to the next model instead of making the client wait another full timeout.
+                    attempts += 1
+                    t0 = time.perf_counter()
+                    try:
+                        if stream:
+                            upstream = await self._attempt(provider, model, call_payload, attempt, stream=True,
+                                                           timeout=timeout)
+                        else:
+                            result = await self._attempt(provider, model, call_payload, attempt, hedge=hedge,
+                                                         timeout=timeout)
+                    except asyncio.CancelledError:
+                        # The other half of a hedge won. This call says nothing about the provider's health.
+                        await asyncio.shield(breaker.release())
+                        raise
+                    except ProviderError as e:
+                        metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                        kind = "rate_limited" if e.status == 429 else ((e.kind or "network") if e.status is None else f"http_{e.status}")
+                        metrics.UPSTREAM_ERRORS.labels(provider.name, kind).inc()
+                        errors.append(f"{name} attempt {attempt + 1}: {e}")
+                        if e.status == 429:
+                            # Don't hammer a rate-limited provider; cool it down and move to the next model.
+                            await quota.cooldown(e.retry_after or 30)
+                            event("provider.cooldown", provider=provider.name, seconds=e.retry_after or 30)
+                            await breaker.release()
+                            break
+                        if not e.provider_fault:
+                            # The request itself was rejected; another provider may accept it, but this
+                            # one isn't broken, so the breaker doesn't count it and we don't retry it here.
+                            await breaker.release()
+                            break
+                        if e.is_timeout and timeout < provider.timeout_s:
+                            # Cut short by the request's deadline, not the provider's own timeout: that says
+                            # little about the provider's health, so the breaker doesn't count it.
+                            await breaker.release()
+                            break
+                        if e.is_timeout:
+                            # A slow provider is likely to be slow again: count it against the breaker and
+                            # move to the next model instead of making the client wait another full timeout.
+                            state = await breaker.record_failure()
+                            metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
+                            break
                         state = await breaker.record_failure()
                         metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
-                        break
-                    state = await breaker.record_failure()
-                    metrics.BREAKER_OPEN.labels(provider.name).set(1 if state is State.OPEN else 0)
-                    if not e.retryable or state is not State.CLOSED or attempt == self.retries:
-                        break  # out of retries: go straight to the next model, don't wait a backoff first
-                    wait = self.backoff * (2**attempt)
-                    if (left := self._left(payload)) is not None and wait >= left:
-                        break  # no time to wait and retry here; the next model may still answer in time
-                    event("retry.backoff", provider=provider.name, attempt=attempt + 1, wait_s=wait)
-                    await self.sleep(wait)
-                    continue
+                        if not e.retryable or state is not State.CLOSED or attempt == self.retries:
+                            break  # out of retries: go straight to the next model, don't wait a backoff first
+                        wait = self.backoff * (2**attempt)
+                        if (left := self._left(payload)) is not None and wait >= left:
+                            break  # no time to wait and retry here; the next model may still answer in time
+                        event("retry.backoff", provider=provider.name, attempt=attempt + 1, wait_s=wait)
+                        await self.sleep(wait)
+                        continue
 
-                await breaker.record_success()
-                metrics.BREAKER_OPEN.labels(provider.name).set(0)
-                notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
-                if name != model_name:
-                    metrics.FALLBACKS.labels(model_name, name).inc()
-                if stream:
-                    # Token counts arrive at the end of the stream; the caller corrects the reservation then.
-                    return RouteResult(
-                        body={}, policy="", requested_model="", served_model=name, provider=provider.name,
-                        attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
-                        shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
-                        quota_reserved=reserve,
-                    )
-                metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
-                await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
-                if self.cache is not None and cache_key:
-                    await self.cache.put(cache_key, result)
-                return self._result(model, provider.name, result, attempts, notes)
+                    await breaker.record_success()
+                    metrics.BREAKER_OPEN.labels(provider.name).set(0)
+                    notes = [*errors, f"reasoning_budget:{name}=+{budget}"] if budget else errors
+                    if name != model_name:
+                        metrics.FALLBACKS.labels(model_name, name).inc()
+                    if stream:
+                        # Token counts arrive at the end of the stream; the caller corrects the reservation then.
+                        handed_off = True
+                        return RouteResult(
+                            body={}, policy="", requested_model="", served_model=name, provider=provider.name,
+                            attempts=attempts, cache_hit=False, prompt_tokens=0, completion_tokens=0,
+                            shadow_cost_usd=0.0, trace=[*notes, f"served:{name}"], stream=upstream,
+                            quota_reserved=reserve,
+                            release=None if slots is None else (lambda s=slots, lease=lease: s.release(lease)),
+                        )
+                    metrics.UPSTREAM_LATENCY.labels(provider.name).observe(time.perf_counter() - t0)
+                    await quota.add_tokens(((result.prompt_tokens + result.completion_tokens) or est_tokens) - reserve)
+                    if self.cache is not None and cache_key:
+                        await self.cache.put(cache_key, result)
+                    return self._result(model, provider.name, result, attempts, notes)
+            finally:
+                if slots is not None and not handed_off:
+                    slots.release(lease)  # done with this model (served, failed or cancelled): free its slot
 
         if self._expired(payload):
             raise NoRouteError(f"deadline exceeded serving {model_name!r}", errors, deadline=True)

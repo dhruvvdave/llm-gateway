@@ -101,7 +101,7 @@ Open http://localhost:8000 to chat through the gateway. Requests from the page c
 can leave them out of eval results.
 
 Grafana is at http://localhost:3000 (dashboard **LLM Gateway**). Provider health, breaker state and quota use
-are at `GET /admin/status`.
+are at `GET /admin/status`; per-key usage at `GET /admin/usage`.
 
 ### Without Docker
 
@@ -149,6 +149,11 @@ running when the budget runs out still finish. One key, 1,000 requests to the mo
 
 The overshoot is the 20 requests that were already running, so it is at most one request's cost times the
 key's concurrency.
+
+`GET /admin/usage?hours=24` shows each key's requests, errors, cache hits, tokens and shadow cost over that
+window and, with budgets on, what it has spent today and has left. Keys appear by their hash label (`key-1a2b3c4d`,
+the same one the logs use), never in full. It reads the request log, which now records the key; with 200,000
+rows over 30 days, a 24-hour summary takes about 9 ms.
 
 ## Models and limits
 
@@ -552,7 +557,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 157 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 159 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

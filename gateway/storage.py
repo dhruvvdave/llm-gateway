@@ -24,10 +24,12 @@ CREATE TABLE IF NOT EXISTS requests (
     completion_tokens INTEGER NOT NULL,
     shadow_cost_usd REAL NOT NULL,
     run_tag TEXT,                  -- x-run-tag header, groups eval / load-test runs
-    error TEXT
+    error TEXT,
+    key_id TEXT                    -- which API key (a hash label, see auth.key_id); "open" without keys
 );
 CREATE INDEX IF NOT EXISTS idx_requests_run ON requests(run_tag);
 """
+INDEXES = "CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);"
 
 
 class RequestLog:
@@ -42,7 +44,10 @@ class RequestLog:
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(requests)")}
         if "ttft_ms" not in cols:  # databases created before streaming
             self._conn.execute("ALTER TABLE requests ADD COLUMN ttft_ms REAL")
-            self._conn.commit()
+        if "key_id" not in cols:  # databases created before per-key usage
+            self._conn.execute("ALTER TABLE requests ADD COLUMN key_id TEXT")
+        self._conn.executescript(INDEXES)
+        self._conn.commit()
         self._lock = asyncio.Lock()
 
     async def write(self, **row) -> None:
@@ -59,6 +64,19 @@ class RequestLog:
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         self._conn.row_factory = sqlite3.Row
         return list(self._conn.execute(sql, params))
+
+    def usage(self, since: float) -> list[dict]:
+        """Per key since a time: requests, errors, cache hits, tokens, shadow cost, mean latency."""
+        rows = self.query(
+            """SELECT COALESCE(key_id, 'open') AS key_id, COUNT(*) AS requests,
+                      SUM(status = 'error') AS errors, SUM(cache_hit) AS cache_hits,
+                      SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
+                      ROUND(SUM(shadow_cost_usd), 6) AS shadow_cost_usd,
+                      ROUND(AVG(CASE WHEN status = 'ok' THEN latency_ms END), 1) AS mean_latency_ms
+               FROM requests WHERE ts >= ? GROUP BY COALESCE(key_id, 'open') ORDER BY shadow_cost_usd DESC""",
+            (since,),
+        )
+        return [dict(r) for r in rows]
 
     def close(self) -> None:
         self._conn.close()

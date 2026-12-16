@@ -182,6 +182,21 @@ def create_app(
             },
         }
 
+    @app.get("/admin/usage")
+    async def usage(request: Request, hours: float = 24):
+        """Per key over the last `hours`: requests, errors, cache hits, tokens, shadow cost; and with daily
+        budgets on, what each key has spent today (UTC) and has left. Keys are shown by their hash label."""
+        if not 0 < hours <= 24 * 90:
+            return openai_error(400, "hours must be above 0 and at most 2160", "invalid_request_error")
+        rows = await asyncio.to_thread(request.app.state.log.usage, time.time() - hours * 3600)
+        if spend is not None:
+            for row in rows:
+                spent = await spend.spent(row["key_id"])
+                row["budget_usd"] = auth.daily_budget_usd
+                row["spent_today_usd"] = round(spent, 6)
+                row["budget_left_usd"] = round(max(0.0, auth.daily_budget_usd - spent), 6)
+        return {"hours": hours, "keys": rows}
+
     def gateway_info(res) -> dict:
         info = {
             "policy": res.policy,
@@ -217,6 +232,7 @@ def create_app(
             provider=res.provider, status=status, attempts=res.attempts, cache_hit=int(res.cache_hit),
             latency_ms=res.latency_ms, ttft_ms=res.ttft_ms, prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens, shadow_cost_usd=res.shadow_cost_usd, run_tag=run_tag, error=error,
+            key_id=getattr(request.state, "kid", None),
         )
 
     @app.post("/v1/chat/completions")
@@ -278,6 +294,7 @@ def create_app(
                 policy=policy_label, requested_model=req.model, served_model=None, provider=None, status="error",
                 attempts=len(e.errors), cache_hit=0, latency_ms=0.0, prompt_tokens=0, completion_tokens=0,
                 shadow_cost_usd=0.0, run_tag=x_run_tag, error="; ".join(e.errors)[:2000],
+                key_id=getattr(request.state, "kid", None),
             )
             if e.deadline:
                 return openai_error(504, str(e), "timeout", e.errors)

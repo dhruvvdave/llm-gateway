@@ -49,6 +49,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Retry budget 20% | calls to a provider failing 50% of the time, per request | 1.67 | 1.19 (p95 2.42 → 1.61 s) | [Retry budget](#retry-budget) |
 | Stale-if-error cache (1 day) | 503s during two 30-min outages of every provider | 214 of 360 | 115 | [Stale answers](#stale-answers-during-an-outage) |
 | Request body limit (4 MiB) | one 50 MB request: gateway time / peak extra memory | 2.4 s / 201 MB | 0.13 s / 1 MB | [Access keys](#access-keys-and-public-deploy) |
+| Drain on restart (60 s grace) | 15 s requests cut off by a restart, of 20 | 20 | 0 | [Access keys](#access-keys-and-public-deploy) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -140,6 +141,11 @@ can't drain the free tiers behind the gateway. `/health`, `/metrics` and the UI'
 the gateway refusing to start without keys, `/metrics` blocked from outside, Grafana and Prometheus on
 localhost only (with a password). [`deploy/ORACLE.md`](deploy/ORACLE.md) walks through putting it on Oracle
 Cloud's free tier step by step, including a 1 GB fallback without the local model or Grafana.
+
+On SIGTERM (`docker compose up -d` after a change, a reboot) the gateway stops accepting requests and lets the
+ones in flight finish for up to `GATEWAY_DRAIN_S` (50 s); the prod compose file gives it a 60 s stop grace
+period. Docker's default of 10 s killed anything slower. 20 requests of 15 s each in flight at SIGTERM
+(`python loadtest/drain.py`): cut off 20 with 10 s, 0 with 60 s.
 
 Request bodies over `GATEWAY_MAX_BODY_BYTES` (4 MiB; 0 = no limit) get 413 before they are read; a chunked
 body is cut off at the limit as it arrives. Caddy enforces the same limit in front. Before, one 50 MB request

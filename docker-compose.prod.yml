@@ -37,6 +37,9 @@ services:
     ports: ["127.0.0.1:8000:8000"]
     volumes: [gateway-data:/data]
     depends_on: [redis]
+    # Docker's default is 10 s, after which in-flight requests (an LLM call can take 30+ s) are killed on
+    # every restart or redeploy. The gateway drains for up to GATEWAY_DRAIN_S (50) on SIGTERM.
+    stop_grace_period: 60s
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

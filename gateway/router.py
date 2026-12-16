@@ -163,7 +163,9 @@ class Router:
         self.deadline_s = float(d) if d not in (None, "") and float(d) > 0 else None
         state = state or LocalState()
         cache_cfg = settings.cache
-        self.cache = state.cache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000)) if cache_cfg.get("enabled") else None
+        self.stale_s = float(cache_cfg.get("stale_if_error_s") or 0)
+        self.cache = (state.cache(cache_cfg.get("ttl_s", 3600), cache_cfg.get("max_entries", 5000), self.stale_s)
+                      if cache_cfg.get("enabled") else None)
         b = settings.reliability.get("breaker", {})
         self.breakers = {
             name: state.breaker(name, b.get("failure_threshold", 5), b.get("reset_after_s", 30))
@@ -517,9 +519,12 @@ class Router:
         errors: list[str] = []
         attempts = 0
         stream = payload.get("_stream", False)
+        stale_keys: list[tuple[str, str]] = []  # (model, cache key) tried, for stale-if-error
         for name in chain or self.candidates(model_name):
             if self._expired(payload):
                 errors.append(f"{name}: deadline exceeded, not tried")
+                if (res := await self._stale(stale_keys, errors, attempts)) is not None:
+                    return res
                 raise NoRouteError(f"deadline exceeded serving {model_name!r}", errors, deadline=True)
             model = self.s.models[name]
             provider = self.s.providers[model.provider]
@@ -544,6 +549,7 @@ class Router:
                     )
                 if cache_key:
                     metrics.CACHE.labels("miss").inc()
+                    stale_keys.append((name, cache_key))
 
             if model.context is not None:
                 need = est_tokens + (call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or 256)
@@ -673,9 +679,28 @@ class Router:
                 if slots is not None and not handed_off:
                     slots.release(lease)  # done with this model (served, failed or cancelled): free its slot
 
+        if (res := await self._stale(stale_keys, errors, attempts)) is not None:
+            return res
         if self._expired(payload):
             raise NoRouteError(f"deadline exceeded serving {model_name!r}", errors, deadline=True)
         raise NoRouteError(f"no model could serve {model_name!r}", errors)
+
+    async def _stale(self, keys: list[tuple[str, str]], errors: list[str], attempts: int) -> RouteResult | None:
+        """Stale-if-error: nothing could answer, so serve an expired cached answer to the same request, if one
+        is still kept (cache.stale_if_error_s). Same model order as the chain, so the best one available wins."""
+        if not self.stale_s or self.cache is None:
+            return None
+        for name, key in keys:
+            if (hit := await self.cache.get_stale(key)) is not None:
+                metrics.CACHE.labels("stale").inc()
+                event("cache.stale_served", model=name)
+                return RouteResult(
+                    body=hit.body, policy="", requested_model="", served_model=name,
+                    provider=self.s.models[name].provider, attempts=attempts, cache_hit=True,
+                    prompt_tokens=hit.prompt_tokens, completion_tokens=hit.completion_tokens, shadow_cost_usd=0.0,
+                    trace=[*errors, f"stale:{name}"],
+                )
+        return None
 
     async def _attempt(
         self, provider, model: ModelConfig, payload: dict, attempt: int, stream: bool = False, hedge: bool = False,

@@ -205,6 +205,19 @@ async def test_cache_roundtrip(state):
     assert hit.body == {"choices": [1]} and (hit.prompt_tokens, hit.completion_tokens) == (3, 4)
 
 
+
+async def test_cache_stale_entries_only_on_request(state):
+    st, clock = state
+    c = st.cache(ttl_s=60, max_entries=10, stale_s=600)
+    key = c.key("m", [{"role": "user", "content": "hi"}], {})
+    await c.put(key, UpstreamResult(body={"choices": [1]}, prompt_tokens=3, completion_tokens=4))
+    clock.t += 120  # past the TTL
+    assert await c.get(key) is None  # not served as a normal hit
+    assert (await c.get_stale(key)).body == {"choices": [1]}
+    clock.t += 600  # past TTL + stale window
+    assert await c.get_stale(key) is None
+
+
 # ---------- Redis: shared by replicas ----------
 
 

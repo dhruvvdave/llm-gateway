@@ -47,6 +47,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Context windows | long prompts sent to the 4k local model and cut off silently, of 1,000 | 114 | 0 | [Context windows](#context-windows) |
 | Request log retention (14 days) | log file after 90 days at 10k requests/day | 96.5 MB | 16.1 MB | [Request log](#request-log-writes) |
 | Retry budget 20% | calls to a provider failing 50% of the time, per request | 1.67 | 1.19 (p95 2.42 → 1.61 s) | [Retry budget](#retry-budget) |
+| Stale-if-error cache (1 day) | 503s during two 30-min outages of every provider | 214 of 360 | 115 | [Stale answers](#stale-answers-during-an-outage) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -311,6 +312,28 @@ they share through the Redis cache.
 
 The 245 left are about the floor: 200 unique prompts plus one call per popular prompt. With free-tier
 limits of 10-30 requests a minute, 122 fewer calls is also several minutes of quota.
+
+### Stale answers during an outage
+
+Free tiers go down together more often than you'd think: Gemini overloaded at the same time Groq's daily tokens
+run out. With `cache.stale_if_error_s` (`CACHE_STALE_IF_ERROR_S`, 0 = off) a cached answer is kept that much
+longer past its hour, and served only when no model in the chain can answer, marked `cache_hit` with trace
+`stale:<model>`. While any model works, requests never see an old answer. It only covers requests the cache
+would take anyway (temperature 0 or unset, not streamed).
+
+A simulated day, one request for `strong` every 10 s, 70% recurring questions, and two 30-minute stretches
+when every provider is down (`python loadtest/stale.py`):
+
+| | Off (before) | 1 day (after) |
+|---|---|---|
+| Requests during the outages | 360 | 360 |
+| Answered from the normal cache | 146 | 146 |
+| Answered from a stale entry | 0 | 99 |
+| Failed (503) | 214 | 115 |
+
+The 115 left are questions nobody had asked in the past day. It is off by default because an answer that
+depends on today's data shouldn't be replayed from yesterday; for the classification this gateway runs, it's
+safe to turn on.
 
 ### Redacting identifiers
 
@@ -736,7 +759,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 199 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 203 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

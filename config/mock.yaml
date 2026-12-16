@@ -60,3 +60,6 @@ cache:
   enabled: true
   ttl_s: 3600
   max_entries: 5000
+  # Keep entries this much longer past ttl_s and serve one only when no model can answer (stale-if-error):
+  # an old answer to the same deterministic request instead of a 503. 0 = off.
+  stale_if_error_s: ${CACHE_STALE_IF_ERROR_S:-0}

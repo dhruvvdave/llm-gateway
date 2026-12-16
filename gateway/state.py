@@ -134,13 +134,16 @@ class LocalSpend:
 
 
 class LocalCache:
-    def __init__(self, ttl_s: float, max_entries: int):
-        self.core = ResponseCache(ttl_s, max_entries)
+    def __init__(self, ttl_s: float, max_entries: int, stale_s: float = 0, clock=time.monotonic):
+        self.core = ResponseCache(ttl_s, max_entries, clock=clock, stale_s=stale_s)
 
     key = staticmethod(ResponseCache.key)
 
     async def get(self, key: str | None) -> UpstreamResult | None:
         return self.core.get(key)
+
+    async def get_stale(self, key: str | None) -> UpstreamResult | None:
+        return self.core.get(key, stale=True)
 
     async def put(self, key: str | None, value: UpstreamResult) -> None:
         self.core.put(key, value)
@@ -162,8 +165,8 @@ class LocalState:
     def rate_limiter(self, rpm: int) -> LocalRateLimiter:
         return LocalRateLimiter(rpm, clock=self.clock or time.monotonic)
 
-    def cache(self, ttl_s: float, max_entries: int) -> LocalCache:
-        return LocalCache(ttl_s, max_entries)
+    def cache(self, ttl_s: float, max_entries: int, stale_s: float = 0) -> LocalCache:
+        return LocalCache(ttl_s, max_entries, stale_s, clock=self.clock or time.monotonic)
 
     def spend(self) -> LocalSpend:
         return LocalSpend(clock=self.clock or time.time)
@@ -353,8 +356,8 @@ class RedisState:
     def rate_limiter(self, rpm: int) -> RedisRateLimiter:
         return RedisRateLimiter(self, rpm)
 
-    def cache(self, ttl_s: float, max_entries: int) -> RedisCache:
-        return RedisCache(self, ttl_s, max_entries)
+    def cache(self, ttl_s: float, max_entries: int, stale_s: float = 0) -> RedisCache:
+        return RedisCache(self, ttl_s, max_entries, stale_s)
 
     def spend(self) -> RedisSpend:
         return RedisSpend(self)
@@ -506,12 +509,13 @@ class RedisCache:
 
     key = staticmethod(ResponseCache.key)
 
-    def __init__(self, st: RedisState, ttl_s: float, max_entries: int):
+    def __init__(self, st: RedisState, ttl_s: float, max_entries: int, stale_s: float = 0):
         self.st = st
         self.ttl_s = ttl_s
-        self.local = st.local.cache(ttl_s, max_entries)
+        self.stale_s = stale_s
+        self.local = st.local.cache(ttl_s, max_entries, stale_s)
 
-    async def get(self, key: str | None) -> UpstreamResult | None:
+    async def get(self, key: str | None, stale: bool = False) -> UpstreamResult | None:
         if key is None:
             return None
 
@@ -520,18 +524,26 @@ class RedisCache:
             if raw is None:
                 return None
             d = json.loads(raw)
+            # Entries live ttl + stale_s in Redis; past ttl they're only for when nothing can answer.
+            age = self.st.clock() - d["t"] if "t" in d else 0.0
+            if age > self.ttl_s + self.stale_s or (age > self.ttl_s and not stale):
+                return None
             return UpstreamResult(body=d["body"], prompt_tokens=d["prompt_tokens"], completion_tokens=d["completion_tokens"])
 
-        return await self.st.run(remote, lambda: self.local.get(key))
+        local = (lambda: self.local.get_stale(key)) if stale else (lambda: self.local.get(key))
+        return await self.st.run(remote, local)
+
+    async def get_stale(self, key: str | None) -> UpstreamResult | None:
+        return await self.get(key, stale=True)
 
     async def put(self, key: str | None, value: UpstreamResult) -> None:
         if key is None:
             return
         raw = json.dumps({"body": value.body, "prompt_tokens": value.prompt_tokens,
-                          "completion_tokens": value.completion_tokens}, separators=(",", ":"))
+                          "completion_tokens": value.completion_tokens, "t": self.st.clock()}, separators=(",", ":"))
 
         async def remote():
-            await self.st.redis.set(self.st.k("cache", key), raw, px=int(self.ttl_s * 1000))
+            await self.st.redis.set(self.st.k("cache", key), raw, px=int((self.ttl_s + self.stale_s) * 1000))
 
         await self.st.run(remote, lambda: self.local.put(key, value))
 

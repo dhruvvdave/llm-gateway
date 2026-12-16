@@ -297,6 +297,7 @@ def create_app(
                 key_id=getattr(request.state, "kid", None),
             )
             if e.deadline:
+                metrics.DEADLINE_EXCEEDED.inc()
                 return openai_error(504, str(e), "timeout", e.errors)
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 

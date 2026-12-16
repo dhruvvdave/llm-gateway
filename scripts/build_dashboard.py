@@ -33,6 +33,13 @@ PANELS = [
      [("max by (provider) (gateway_breaker_open)", "{{provider}}")], 12),
     ("Quota skips (429s avoided)", "timeseries", "short",
      [("sum by (provider) (increase(gateway_quota_skips_total[5m]))", "{{provider}}")], 12),
+    ("Refused or timed out", "timeseries", "short",
+     [("sum(increase(gateway_auth_failures_total[5m]))", "bad key"),
+      ("sum(increase(gateway_client_rate_limited_total[5m]))", "key rate limit"),
+      ("sum(increase(gateway_client_over_budget_total[5m]))", "key over budget"),
+      ("sum(increase(gateway_deadline_exceeded_total[5m]))", "deadline (504)")], 12),
+    ("Identifiers redacted", "timeseries", "short",
+     [("sum by (kind) (increase(gateway_redactions_total[5m]))", "{{kind}}")], 12),
     # Traces need the `tracing` compose profile and OTEL_EXPORTER_OTLP_ENDPOINT; otherwise these stay empty.
     ("Failed requests (traces)", "table", "short",
      [('{resource.service.name=~"llm-gateway.*" && kind=server && status=error}', "")], 12),

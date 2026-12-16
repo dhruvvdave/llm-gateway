@@ -389,6 +389,82 @@
     },
     {
       "id": 13,
+      "title": "Refused or timed out",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(gateway_auth_failures_total[5m]))",
+          "legendFormat": "bad key",
+          "refId": "A",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_client_rate_limited_total[5m]))",
+          "legendFormat": "key rate limit",
+          "refId": "B",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_client_over_budget_total[5m]))",
+          "legendFormat": "key over budget",
+          "refId": "C",
+          "exemplar": false
+        },
+        {
+          "expr": "sum(increase(gateway_deadline_exceeded_total[5m]))",
+          "legendFormat": "deadline (504)",
+          "refId": "D",
+          "exemplar": false
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Identifiers redacted",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (kind) (increase(gateway_redactions_total[5m]))",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "exemplar": false
+        }
+      ]
+    },
+    {
+      "id": 15,
       "title": "Failed requests (traces)",
       "type": "table",
       "datasource": {
@@ -397,7 +473,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 40,
+        "y": 48,
         "w": 12,
         "h": 8
       },
@@ -422,7 +498,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 16,
       "title": "Slow requests over 3 s (traces)",
       "type": "table",
       "datasource": {
@@ -431,7 +507,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 48,
+        "y": 56,
         "w": 12,
         "h": 8
       },

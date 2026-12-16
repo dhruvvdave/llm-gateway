@@ -565,3 +565,31 @@ def test_streamed_cached_tokens_are_charged_at_the_cached_price(env):
         200, text=sse_body(["o", "k"], usage), headers={"content-type": "text/event-stream"}))
     events = stream_events(ask(client, "q", model="fast", stream=True))
     assert events[-1]["x_gateway"]["shadow_cost_usd"] == pytest.approx((104 * 0.17 + 896 * 0.09 + 20 * 0.36) / 1e6)
+
+
+def test_max_cost_skips_models_that_could_cost_more(env):
+    client, fake, _ = env
+    # strong's worst case for a short prompt and max_tokens 100: ~100 * $2.50/M = $0.00025; big-open's ~$0.00006
+    r = ask(client, model="strong", max_tokens=100, headers={"x-max-cost-usd": "0.0001"})
+    gw = r.json()["x_gateway"]
+    assert r.status_code == 200 and gw["served_model"] == "big-open"
+    assert any("cost cap" in t for t in gw["trace"])
+    assert ("generativelanguage.googleapis.com", "gemini-3.5-flash-lite") not in fake.calls
+
+
+def test_max_cost_nothing_fits(env):
+    client, _, _ = env
+    r = ask(client, model="strong", max_tokens=100, headers={"x-max-cost-usd": "0"})
+    assert r.status_code == 400 and r.json()["error"]["type"] == "cost_cap_exceeded"
+    assert ask(client, headers={"x-max-cost-usd": "cheap"}).status_code == 400
+
+
+def test_max_cost_covers_the_whole_cascade(env):
+    client, fake, _ = env
+    fake.set("api.groq.com", lambda b: httpx.Response(200, json=completion('{"category": "x", "confidence": 0.2}')))
+    # fast costs ~$0.000024 here; strong's worst case (~$0.00025) fits a $0.00027 cap alone, not after fast,
+    # so the escalation goes down strong's fallback chain to big-open, which fits
+    r = ask(client, max_tokens=100, headers={"x-routing-policy": "cascade", "x-max-cost-usd": "0.00027"})
+    gw = r.json()["x_gateway"]
+    assert gw["served_model"] == "big-open" and any(t.startswith("strong:") and "cost cap" in t for t in gw["trace"])
+    assert gw["shadow_cost_usd"] <= 0.00027

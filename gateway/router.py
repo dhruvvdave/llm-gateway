@@ -34,6 +34,7 @@ from .state import LocalState
 from .tracing import event, fail, set_attrs, tracer
 
 POLICIES = ("fixed", "rules", "cascade")
+ASSUMED_MAX_TOKENS = 1024  # answer length assumed for a cost cap when the client sent no max_tokens
 HEDGE_WINDOW = 256  # latencies kept per model for automatic hedging
 HEDGE_MIN_SAMPLES = 20  # no automatic hedging until this many
 HEDGE_MIN_MS = 50.0
@@ -196,14 +197,17 @@ class Router:
     async def route(
         self, payload: dict[str, Any], policy: str | None = None, task: str | None = None, use_cache: bool = True,
         stream: bool = False, reasoning_budget: int | None = None, deadline_s: float | None = None,
+        max_cost_usd: float | None = None,
     ) -> RouteResult:
         """Route a request. deadline_s: seconds the whole request may take (default: reliability.deadline_s).
+        max_cost_usd: skip any model whose worst-case shadow cost for this request is above it.
  With stream=True the result carries an open upstream stream, except for the
         cascade: it has to read a whole answer to judge it, so it runs unstreamed (result.stream is None)."""
         with tracer.start_as_current_span("route", record_exception=False) as span:
             set_attrs(span, **{"gateway.requested_model": payload.get("model") or "auto", "gateway.task": task})
             try:
-                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget, deadline_s)
+                res = await self._route(payload, policy, task, use_cache, stream, reasoning_budget, deadline_s,
+                                        max_cost_usd)
             except NoRouteError as e:
                 fail(span, str(e))
                 set_attrs(span, **{"gateway.errors": e.errors[:20]})
@@ -222,7 +226,7 @@ class Router:
 
     async def _route(
         self, payload: dict[str, Any], policy: str | None, task: str | None, use_cache: bool, stream: bool,
-        reasoning_budget: int | None = None, deadline_s: float | None = None,
+        reasoning_budget: int | None = None, deadline_s: float | None = None, max_cost_usd: float | None = None,
     ) -> RouteResult:
         started = time.perf_counter()
         requested = payload.get("model") or "auto"
@@ -232,6 +236,8 @@ class Router:
         payload = {**payload, "_use_cache": use_cache, "_stream": stream}
         if reasoning_budget is not None:
             payload["_reasoning_budget"] = reasoning_budget
+        if max_cost_usd is not None:
+            payload["_max_cost"] = max_cost_usd
         if deadline_s := deadline_s or self.deadline_s:
             payload["_deadline"] = self.clock() + deadline_s
             event("request.deadline", seconds=deadline_s)
@@ -282,8 +288,11 @@ class Router:
         for i, model in enumerate(steps):
             if model in served:
                 continue  # an earlier step already fell back to this model; don't pay for it twice
+            step_payload = payload
+            if payload.get("_max_cost") is not None:  # the cap is for the whole cascade, not each step
+                step_payload = {**payload, "_max_cost": payload["_max_cost"] - total_cost}
             try:
-                res = await self.call_with_fallback(model, payload, est_tokens)
+                res = await self.call_with_fallback(model, step_payload, est_tokens)
             except NoRouteError as e:
                 trace.extend(e.errors)
                 continue
@@ -478,6 +487,14 @@ class Router:
                     )
                 if cache_key:
                     metrics.CACHE.labels("miss").inc()
+
+            if (cap := payload.get("_max_cost")) is not None:
+                out_cap = call_payload.get("max_tokens") or call_payload.get("max_completion_tokens") or ASSUMED_MAX_TOKENS
+                worst = shadow_cost(model, est_tokens, out_cap)
+                if worst > cap:
+                    metrics.COST_CAP_SKIPS.labels(name).inc()
+                    errors.append(f"{name}: worst case ${worst:.6f} is over the ${cap:.6f} cost cap")
+                    continue
 
             breaker = self.breakers[provider.name]
             quota = self.quotas[provider.name]

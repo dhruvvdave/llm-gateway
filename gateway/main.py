@@ -15,6 +15,7 @@ Headers the gateway understands:
     x-run-tag:        label stored with the request log row (groups eval / load-test runs)
     x-cache: bypass   skip the response cache (evals use this so policies don't share answers)
     x-request-timeout: seconds the whole request may take (0 < s <= 600); 504 if it runs out
+    x-max-cost-usd:   the most this request may cost at paid prices; models that could cost more are skipped
 """
 
 from __future__ import annotations
@@ -248,7 +249,16 @@ def create_app(
         x_cache: str | None = Header(default=None),
         x_reasoning_budget: str | None = Header(default=None),
         x_request_timeout: str | None = Header(default=None),
+        x_max_cost_usd: str | None = Header(default=None),
     ):
+        max_cost = None
+        if x_max_cost_usd is not None:
+            try:
+                max_cost = float(x_max_cost_usd)
+            except ValueError:
+                max_cost = -1.0
+            if not max_cost >= 0:
+                return openai_error(400, "x-max-cost-usd must be a number of dollars, 0 or more", "invalid_request_error")
         deadline = None
         if x_request_timeout is not None:
             try:
@@ -292,7 +302,7 @@ def create_app(
         try:
             res = await router.route(
                 payload, policy=x_routing_policy, task=x_task, use_cache=x_cache != "bypass", stream=req.stream,
-                reasoning_budget=budget, deadline_s=deadline,
+                reasoning_budget=budget, deadline_s=deadline, max_cost_usd=max_cost,
             )
         except UnknownModelError as e:
             return openai_error(404, f"unknown model {e}; see GET /v1/models", "invalid_request_error")
@@ -309,6 +319,9 @@ def create_app(
             if e.deadline:
                 metrics.DEADLINE_EXCEEDED.inc()
                 return openai_error(504, str(e), "timeout", e.errors)
+            if max_cost is not None and any("cost cap" in err for err in e.errors):
+                return openai_error(400, f"no model can serve this request within x-max-cost-usd ${max_cost:g}",
+                                    "cost_cap_exceeded", e.errors)
             return openai_error(503, str(e), "upstream_unavailable", e.errors)
 
         if downgraded:

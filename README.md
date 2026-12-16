@@ -39,6 +39,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Automatic hedge delay | extra calls after the provider slows 2x, fixed 650 ms vs auto | 44.0% | 6.3% | [Hedged requests](#automatic-hedge-delay) |
 | Redaction (`GATEWAY_REDACT`) | card numbers, emails, phones, SIN/SSN, IBANs reaching the provider | 100% | 0% of 6,000 synthetic (8 µs/msg) | [Redaction](#redacting-identifiers) |
 | Cached-prompt pricing | shadow cost error, 1,500-token system prompt, `strong` | +294% | 0% | [Prompt caching](#prompt-caching-and-shadow-cost) |
+| Cost cap per request (`x-max-cost-usd`) | requests over a $0.0005 cap, 1,000 mixed-length prompts | 726 | 0 | [Cost caps](#cost-cap-per-request) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -97,7 +98,8 @@ client.chat.completions.create(model="auto", messages=[...], extra_headers={"x-r
 
 Request headers: `x-routing-policy` (fixed | rules | cascade), `x-task` (hint for the rules policy, e.g. `classify`),
 `x-run-tag` (label in the request log), `x-cache: bypass`, `x-reasoning-budget: N` (0-4096, extra thinking room
-for reasoning models), `x-request-timeout: S` (seconds the whole request may take; 504 when it runs out). With tracing on, every response carries `x-trace-id`.
+for reasoning models), `x-request-timeout: S` (seconds the whole request may take; 504 when it runs out),
+`x-max-cost-usd: D` (the most this request may cost at paid prices; see [Cost caps](#cost-cap-per-request)). With tracing on, every response carries `x-trace-id`.
 
 Open http://localhost:8000 to chat through the gateway. Requests from the page carry the run tag `ui`, so you
 can leave them out of eval results.
@@ -207,6 +209,23 @@ Before, shadow cost overstated `strong` nearly four times, and ranked it the mor
 long cached prompt, it is the cheaper one: Gemini's 90% cache discount outweighs its higher list price. The
 eval's prompts are too short to be cached (providers cache only prefixes of 128-1,024+ tokens), so its numbers
 don't change.
+
+### Cost cap per request
+
+`x-max-cost-usd: 0.0005` skips any model whose worst case for this request (the prompt estimate at the input
+price plus `max_tokens` at the output price; 1,024 tokens if the client sent no `max_tokens`) is over the cap,
+so the request goes down its fallback chain to one that fits. In a cascade the cap covers all steps together.
+If nothing fits, the answer is 400 `cost_cap_exceeded`. A cache hit costs nothing and always fits.
+
+1,000 requests for `strong`, prompts of 50 to 3,000 tokens, `max_tokens` 200 (`python loadtest/cost_cap.py`):
+
+| Cap | Over the cap | Most expensive | Mean | Served by |
+|---|---|---|---|---|
+| none (before) | 726 | $0.001383 | $0.000705 | strong 1,000 |
+| $0.0005 | 0 | $0.000487 | $0.000275 | big-open 836, backup 164 |
+
+The estimate is a worst case, so a request can be sent elsewhere even when the expensive model's actual
+answer would have fit.
 
 ### Redacting identifiers
 
@@ -585,7 +604,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 164 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 167 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```
@@ -602,7 +621,7 @@ evals/           synthetic dataset generator, eval runner
 loadtest/        Locust scenario, time-to-first-token check, tracing overhead benchmark, shared_state.py (limits across
                  processes), daily_tokens.py (a simulated day of Groq quota), hedge.py (hedging vs tail latency),
                  budget.py (per-key budget under load), deadline.py (worst case with hung providers),
-                 cached_pricing.py (shadow cost with cached prompts)
+                 cached_pricing.py (shadow cost with cached prompts), cost_cap.py (x-max-cost-usd)
 deploy/          Prometheus and Tempo config, Grafana provisioning and dashboard
 scripts/         build_dashboard.py regenerates the Grafana JSON
 ```

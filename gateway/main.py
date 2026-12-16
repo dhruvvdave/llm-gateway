@@ -6,6 +6,8 @@ Point any OpenAI SDK at http://localhost:8000/v1 and use model="auto" (routed by
 model name from config/providers.yaml.
 
 Auth: when GATEWAY_API_KEYS is set, send "Authorization: Bearer <key>" (see gateway/auth.py).
+Privacy: GATEWAY_REDACT=true masks card numbers, emails, phone numbers and the like before a prompt leaves
+the gateway and restores them in the answer (see gateway/redact.py).
 
 Headers the gateway understands:
     x-routing-policy: fixed | rules | cascade   (overrides the default for model="auto")
@@ -20,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -31,10 +34,11 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from . import metrics
-from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, key_from_headers
+from .auth import PROTECTED_PREFIXES, AuthConfig, Authenticator, _truthy, key_from_headers
 from .config import Settings, load_settings
 from .pricing import estimate_tokens, shadow_cost
 from .providers import ProviderClient, usage_tokens
+from .redact import Redaction, StreamRestorer, redact_messages, restore_body
 from .router import MAX_REASONING_BUDGET, NoRouteError, Router, UnknownModelError, prompt_text
 from .schemas import ChatRequest
 from .state import make_state
@@ -66,6 +70,7 @@ def create_app(
     state = state or make_state()
     authenticator = Authenticator(auth, state.rate_limiter(auth.rate_limit_rpm))
     spend = state.spend() if auth.daily_budget_usd > 0 else None
+    redact = _truthy(os.environ.get("GATEWAY_REDACT"))
     if not auth.enabled:
         log.warning("GATEWAY_API_KEYS is empty: anyone who can reach this gateway can use it")
     tracer_provider = setup_tracing()  # None unless OTEL_EXPORTER_OTLP_ENDPOINT is set
@@ -252,6 +257,11 @@ def create_app(
         payload = req.model_dump(exclude_none=True)
         payload.pop("stream", None)
         policy_label = x_routing_policy or (router.default_policy() if req.model == "auto" else "direct")
+        redaction = Redaction()
+        if redact:
+            payload["messages"], redaction = redact_messages(payload["messages"])
+            for kind, n in redaction.counts.items():
+                metrics.REDACTIONS.labels(kind).inc(n)
 
         try:
             res = await router.route(
@@ -280,15 +290,18 @@ def create_app(
             headers["x-gateway-budget-remaining-usd"] = f"{max(0.0, left):.6f}"
         if req.stream:
             if res.stream is not None:
-                gen = relay_stream(request, res, x_run_tag, payload["messages"])
+                gen = relay_stream(request, res, x_run_tag, payload["messages"], redaction)
             else:
+                res.body = restore_body(res.body, redaction)
                 gen = replay_as_stream(request, res, x_run_tag)
             return StreamingResponse(gen, media_type="text/event-stream", headers={**headers, "cache-control": "no-cache"})
 
         await record(request, res, x_run_tag)
-        body = dict(res.body)
+        body = restore_body(dict(res.body), redaction)
         body["model"] = res.served_model
         body["x_gateway"] = gateway_info(res)
+        if redaction.counts:
+            body["x_gateway"]["redacted"] = redaction.counts
         return JSONResponse(body, headers=headers)
 
     def sse(obj) -> str:
@@ -318,7 +331,8 @@ def create_app(
             await router.breakers[res.provider].record_failure()
         await record(request, res, run_tag, status, error, exemplar)
 
-    async def relay_stream(request: Request, res, run_tag: str | None, messages: list[dict]):
+    async def relay_stream(request: Request, res, run_tag: str | None, messages: list[dict],
+                           redaction: Redaction | None = None):
         """Pass the upstream SSE stream through, chunk by chunk, measuring time to first token and
         collecting usage for shadow cost. Ends with a chunk carrying the x_gateway block."""
         router: Router = request.app.state.router
@@ -326,6 +340,7 @@ def create_app(
         started = time.perf_counter() - res.latency_ms / 1000  # latency_ms so far = routing + connect
         prompt_estimate = estimate_tokens(prompt_text(messages))
         text, usage, error, done, client_gone = [], None, None, False, False
+        restorer = StreamRestorer(redaction) if redaction is not None and redaction.originals else None
         try:
             async for line in res.stream.aiter_lines():
                 if not line.startswith("data:"):
@@ -348,6 +363,8 @@ def create_app(
                         if res.ttft_ms is None:
                             res.ttft_ms = (time.perf_counter() - started) * 1000
                         text.append(piece)
+                        if restorer is not None:
+                            choice["delta"]["content"] = restorer.feed(piece)
                 chunk["model"] = res.served_model
                 yield sse(chunk)
             done = done or error is None
@@ -370,6 +387,9 @@ def create_app(
             asyncio.get_running_loop().create_task(
                 settle_stream(router, res, error, request, run_tag, status, metrics.exemplar())
             )
+        if restorer is not None and (rest := restorer.flush()):
+            yield sse({"id": "gw", "object": "chat.completion.chunk", "created": int(time.time()),
+                       "model": res.served_model, "choices": [{"index": 0, "delta": {"content": rest}}]})
         if error:
             yield sse({"error": {"message": error, "type": "upstream_error"}})
         else:

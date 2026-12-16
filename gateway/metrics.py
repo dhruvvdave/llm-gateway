@@ -43,6 +43,7 @@ HEDGES = Counter(
     "gateway_hedges_total", "Hedged requests: a second call sent because the first was slow, and which won",
     ["model", "hedge_model", "winner"],
 )
+REDACTIONS = Counter("gateway_redactions_total", "Identifiers masked before a prompt left the gateway", ["kind"])
 QUOTA_SKIPS = Counter("gateway_quota_skips_total", "Times a provider was skipped to avoid a 429", ["provider"])
 AUTH_FAILURES = Counter("gateway_auth_failures_total", "Requests refused for a missing or wrong API key")
 CLIENT_RATE_LIMITED = Counter("gateway_client_rate_limited_total", "Requests refused by the per-key rate limit")

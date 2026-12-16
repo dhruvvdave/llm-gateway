@@ -36,6 +36,7 @@ Every feature ships with a measured before and after. Details and how to rerun e
 | Per-key daily budget | shadow $ one key spent in 1,000 requests, $0.01 budget | $0.0803 | $0.0116 | [Daily budgets](#daily-budgets-per-key) |
 | Request deadline (90 s default) | worst case when every provider hangs | 180 s | 90 s | [Deadlines](#request-deadlines) |
 | Automatic hedge delay | extra calls after the provider slows 2x, fixed 650 ms vs auto | 44.0% | 6.3% | [Hedged requests](#automatic-hedge-delay) |
+| Redaction (`GATEWAY_REDACT`) | card numbers, emails, phones, SIN/SSN, IBANs reaching the provider | 100% | 0% of 6,000 synthetic (8 µs/msg) | [Redaction](#redacting-identifiers) |
 | Reasoning budget 200 (mock only) | cascade shadow cost / 1k req | $0.0342 | $0.0244 | [Reasoning budget](#reasoning-budget-room-for-the-fast-tier-to-think) |
 
 The reasoning budget is off by default until the real-provider run decides it; the mock can't say whether it
@@ -173,6 +174,31 @@ running total, in memory and in Redis alike, so a check costs the same however m
 (Redis acquire p50 0.93 ms with or without `tpd`).
 
 Use only synthetic data. Some free tiers may train on prompts.
+
+### Redacting identifiers
+
+With `GATEWAY_REDACT=true`, the gateway masks identifiers in the request's messages before they leave
+(`[CARD_1]`, `[EMAIL_1]`, ...) and puts the originals back into the answer, streamed or not, so the client sees
+its own data and the provider never does. The same value gets the same placeholder within a request, so the
+model can still tell two cards apart. It finds card numbers (Luhn-checked), IBANs (mod-97), Canadian SINs and
+US SSNs, emails and North American phone numbers ([`gateway/redact.py`](gateway/redact.py)); counts are on
+`gateway_redactions_total` and in the response's `x_gateway.redacted`.
+
+Offline check on seeded synthetic text (`python evals/redaction_check.py`): 1,000 examples of each kind in the
+formats people write them, and 9,000 decoys that look numeric but aren't identifiers:
+
+| | Examples | Masked |
+|---|---|---|
+| Card, email, phone, SIN, SSN, IBAN (each) | 1,000 | 100% |
+| Store numbers, amounts, dates, times, postal codes, 8- and 12-digit references | 5,955 | 0% |
+| The 300 eval transactions | 300 | 0% |
+| Random 16-digit references | 1,022 | 10.3% |
+| Random 9-digit references written 3-3-3 | 1,022 | 7.9% |
+
+A random 16-digit number passes the card checksum one time in ten, and a 3-3-3 one the SIN checksum about as
+often, so those get masked; that costs nothing, since the answer gets them back. 100% is on the formats the
+checker knows, by construction: a name, an address, or a card written as words passes through. It's a
+seatbelt for the free tiers, not a reason to send them real data. Masking costs about 8 µs per message.
 
 ## Evals
 
@@ -526,7 +552,7 @@ now fails over 1 s sooner (1.75 s of backoff became 0.75 s).
 ## Tests
 
 ```bash
-pytest -q        # 130 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
+pytest -q        # 157 tests, no network or keys needed (upstreams are faked with httpx.MockTransport)
 TEST_REDIS_URL=redis://localhost:6379/15 pytest -q tests/test_state.py   # the Redis tests on a real Redis, as CI does
 ruff check .
 ```

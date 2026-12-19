@@ -134,7 +134,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
             base_url=p["base_url"].rstrip("/"),
             api_key_env=p.get("api_key_env"),
             timeout_s=float(p.get("timeout_s", 30)),
-            limits={k: v for k, v in (p.get("limits") or {}).items() if k not in ("reserve", "concurrency", "queue_ms")},
+            limits={k: int(v) for k, v in (p.get("limits") or {}).items()
+                    if k not in ("reserve", "concurrency", "queue_ms") and v not in (None, "")},
             reserve=float((p.get("limits") or {}).get("reserve", 0) or 0),
             concurrency=int(c) if (c := (p.get("limits") or {}).get("concurrency")) not in (None, "") else None,
             queue_ms=float((p.get("limits") or {}).get("queue_ms") or 0),

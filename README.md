@@ -488,8 +488,13 @@ If a run hit a quota and fell back, repair just those rows on a later day. The e
 ran cleanly aren't sent again:
 
 ```bash
-python evals/run_eval.py --policies rules --redo-fallbacks rules --sleep 2.5
+python evals/run_eval.py --policies rules --redo-fallbacks rules --sleep 7
 ```
+
+Groq's free tier for gpt-oss-20b is 10 requests a minute and 100 a day (Dec 2026), and the config now
+says so (`GROQ_RPM`, `GROQ_RPD`). Keep `--sleep` at 7 or more for policies that use `fast`. The eval stops a
+policy once 3 rows in a row fall back for quota (`--stop-on-quota`), so a run that hits the daily cap
+doesn't keep going and record skewed rows. Pick it up the next day with `--redo-fallbacks`.
 
 ### Pipeline check against the mock provider
 

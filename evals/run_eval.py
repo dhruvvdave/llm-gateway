@@ -464,6 +464,9 @@ def main() -> None:
                     help="re-send cached examples of these policies on which a model was skipped or failed "
                          "(e.g. Groq out of quota), so a quota-starved run can be repaired; the new row replaces "
                          "the old one")
+    ap.add_argument("--stop-on-quota", type=int, default=3, metavar="N",
+                    help="stop a policy after N rows in a row fall back because a provider is out of quota "
+                         "(0 = never), so a quota-starved run doesn't record hundreds of skewed rows")
     ap.add_argument("--max-tokens", type=int, default=40)
     ap.add_argument("--low-priority", action="store_true",
                     help="send x-priority: low, so the run leaves each provider's reserved quota (QUOTA_RESERVE) free")
@@ -516,6 +519,7 @@ def main() -> None:
         with httpx.Client(timeout=120, headers=auth) as client, cache_path.open("a") as out:
             for policy in args.policies:
                 sent = 0
+                quota_streak = 0  # rows in a row where a model was skipped for quota or rate limit
                 for ex in examples:
                     cached = cache.get((policy, ex["id"]))
                     redo = policy in args.redo_fallbacks and bool(fallback_reasons(cached or {}))
@@ -559,6 +563,15 @@ def main() -> None:
                     }
                     cache[(policy, ex["id"])] = row
                     out.write(json.dumps(row) + "\n")
+                    starved = [w for w in fallback_reasons(row) if "near quota" in w or "Rate limit" in w
+                               or "rate limited" in w]
+                    quota_streak = quota_streak + 1 if starved else 0
+                    if args.stop_on_quota and quota_streak >= args.stop_on_quota:
+                        print(f"[{policy}] stopping: {quota_streak} rows in a row fell back because a provider is "
+                              f"out of quota ({starved[0]}). Rerun later with --redo-fallbacks {policy}.",
+                              file=sys.stderr)
+                        out.flush()
+                        break
                     out.flush()
                     if args.sleep:
                         time.sleep(args.sleep)
